@@ -1,0 +1,124 @@
+"""Shared constants and Pydantic models for the locker backend and the cabinet simulator."""
+from __future__ import annotations
+
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+# ---- Backend deposit lifecycle states ----
+ST_WAIT_OPEN = "WAIT_OPEN"              # open command issued, waiting for OPENED fact
+ST_OPEN = "OPEN"                        # door open, waiting for staff to place the item
+ST_ACTIVE = "ACTIVE"                    # item stored, credential issued
+ST_PICKUP_PENDING = "PICKUP_PENDING"    # pickup open command issued
+ST_PICKUP_OPEN = "PICKUP_OPEN"          # pickup door open, waiting for EMPTY confirmation
+ST_CLOSED_NO_ITEM = "CLOSED_NO_ITEM"    # door closed before staff placed anything
+ST_RESHAPE_PENDING = "RESHAPE_PENDING"  # partition change command in flight
+ST_CANCEL_PENDING = "CANCEL_PENDING"    # cancellation requested, waiting for door CLOSED
+ST_CANCELLED = "CANCELLED"              # terminal
+ST_FAILED = "FAILED"                    # terminal (hardware command permanently failed)
+ST_COMPLETED = "COMPLETED"              # terminal (item retrieved)
+
+TERMINAL_STATES = {ST_CANCELLED, ST_FAILED, ST_COMPLETED}
+
+# ---- Machine request states ----
+REQ_PENDING = "PENDING"
+REQ_EXECUTED = "EXECUTED"
+REQ_FAILED = "FAILED"
+
+# ---- Machine door states ----
+DOOR_CLOSED = "CLOSED"
+DOOR_OPEN = "OPEN"
+
+# ---- Hardware event types ----
+EV_OPENED = "OPENED"
+EV_CLOSED = "CLOSED"
+
+# ---- Request types ----
+REQ_OPEN = "open"
+REQ_RESHAPE = "reshape"
+REQ_AUTO_CLOSE = "auto_close"  # simulator-internal
+
+
+class SimDirective(BaseModel):
+    """Test injection carried alongside a normal command. Never used by real hardware."""
+
+    delay_seconds: Optional[float] = Field(default=None, ge=0)
+    hold: bool = False                       # execute only via admin /requests/{id}/execute
+    lose_response: bool = False              # command executes but POST answers 503
+    fail: bool = False                       # simulator-side permanent failure
+    auto_close: bool = True                  # auto-close an open door (open only)
+    close_delay_seconds: Optional[float] = Field(default=None, ge=0)
+    inject_closed_open_door: bool = False    # auto_close stays CLOSED but reports CLOSED anyway
+
+
+class OpenRequest(BaseModel):
+    request_id: str
+    kind: str = REQ_OPEN
+    row_id: str
+    units: list[int]
+    sim: Optional[SimDirective] = None
+
+
+class ReshapeRequest(BaseModel):
+    request_id: str
+    kind: str = REQ_RESHAPE
+    row_id: str
+    partition: list[list[int]]               # full-row partition after the change
+    sim: Optional[SimDirective] = None
+
+
+class RowInitRequest(BaseModel):
+    row_id: str
+    unit_count: int = Field(gt=0)
+
+
+class EventAck(BaseModel):
+    up_to_seq: int
+
+
+class DepositRequest(BaseModel):
+    row_id: str
+    size: int = Field(gt=0)
+    wait_seconds: float = Field(default=2.0, ge=0)
+    sim: Optional[SimDirective] = None
+
+
+class PickupRequest(BaseModel):
+    credential: str
+    sim: Optional[SimDirective] = None
+
+
+class EmptyRequest(BaseModel):
+    credential: str
+
+
+class InjectEventRequest(BaseModel):
+    row_id: str
+    units: list[int]
+    event_type: str
+
+
+class RawEventRequest(BaseModel):
+    """Test-only hardware report: arbitrary (possibly reshaped-away) unit group,
+    and an explicit sequence number so stale-sequence rejection can be exercised."""
+
+    row_id: str
+    units: list[int]
+    event_type: str
+    seq: Optional[int] = Field(default=None, gt=0)
+
+
+class CloseDoorRequest(BaseModel):
+    row_id: str
+    units: list[int]
+    leave_open: bool = False                 # door-not-closed injection: persist CLOSED event only
+
+
+def validate_partition(partition: list[list[int]], unit_count: int) -> None:
+    """A valid partition of a row is an ordered, gap-free cover of units 1..unit_count."""
+    flat = [u for part in partition for u in part]
+    if flat != list(range(1, unit_count + 1)):
+        raise ValueError("partition must be an ordered cover of units 1..N with no overlap or gap")
+    for part in partition:
+        if part != list(range(part[0], part[-1] + 1)):
+            raise ValueError("every compartment must be a contiguous unit range")

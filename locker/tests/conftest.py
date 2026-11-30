@@ -1,0 +1,245 @@
+"""Pytest fixtures: two real uvicorn HTTP servers in daemon threads.
+
+The cabinet simulator and the management backend each own an isolated SQLite
+file. A 'restart' recreates the ASGI app against the same files, which is
+exactly the durable-recovery scenario the requirements demand.
+"""
+from __future__ import annotations
+
+import pathlib
+import socket
+import sys
+import threading
+import time
+
+import httpx
+import pytest
+import uvicorn
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+from locker.backend import create_backend_app  # noqa: E402
+from locker.machine import create_machine_app  # noqa: E402
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class ServerHandle:
+    def __init__(self, name: str, app_factory, db_path: str, **factory_kwargs):
+        self.name = name
+        self.app_factory = app_factory
+        self.db_path = db_path
+        self.factory_kwargs = factory_kwargs
+        self.port = _free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.server: uvicorn.Server | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        app = self.app_factory(self.db_path, **self.factory_kwargs)
+        config = uvicorn.Config(app, host="127.0.0.1", port=self.port,
+                                log_level="error", lifespan="on")
+        self.server = uvicorn.Server(config)
+        self.server.should_exit = False
+        self.thread = threading.Thread(target=self.server.run,
+                                       name=f"uvicorn-{self.name}", daemon=True)
+        self.thread.start()
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                if httpx.get(f"{self.base_url}/healthz", timeout=1).status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.05)
+        raise RuntimeError(f"server {self.name} did not start")
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.should_exit = True
+            self.thread.join(timeout=10)
+
+    def restart(self) -> None:
+        """Simulate process restart: same durable DB file, fresh application state."""
+        self.stop()
+        self.start()
+
+
+@pytest.fixture()
+def stack(tmp_path):
+    machine_db = str(tmp_path / "machine.db")
+    backend_db = str(tmp_path / "backend.db")
+    machine = ServerHandle("machine", create_machine_app, machine_db,
+                           start_background_worker=True)
+    machine.start()
+    backend = ServerHandle("backend", create_backend_app, backend_db,
+                           start_background_worker=False,
+                           hardware_base_url=machine.base_url)
+    backend.start()
+    try:
+        yield machine, backend
+    finally:
+        backend.stop()
+        machine.stop()
+
+
+@pytest.fixture()
+def api(stack):
+    machine, backend = stack
+
+    class Api:
+        machine_url = machine.base_url
+        backend_url = backend.base_url
+
+        @staticmethod
+        def init_row(row_id: str = "A", unit_count: int = 6):
+            resp = httpx.post(f"{backend.base_url}/admin/rows",
+                              json={"row_id": row_id, "unit_count": unit_count},
+                              timeout=10)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        @staticmethod
+        def sync():
+            resp = httpx.post(f"{backend.base_url}/admin/sync", timeout=10)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        @staticmethod
+        def deposit(size: int, row_id: str = "A", wait: float = 0.0, sim=None):
+            payload = {"row_id": row_id, "size": size,
+                       "wait_seconds": wait}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/deposits", json=payload, timeout=15)
+
+        @staticmethod
+        def full_deposit(size: int, row_id: str = "A", sim=None):
+            """Drive the whole intake handshake and return the ACTIVE deposit view."""
+            sim = dict(sim or {})
+            sim.setdefault("auto_close", False)  # deterministic hand-controlled door
+            resp = Api.deposit(size, row_id=row_id, wait=3, sim=sim)
+            assert resp.status_code in (200, 201), resp.text
+            dep = resp.json()
+            # The simulator keeps the door open (auto_close disabled): the backend
+            # must still be waiting for the staff placement handshake.
+            assert dep["state"] == "OPEN", dep
+            assert Api.place(dep["deposit_id"]).status_code == 200
+            units = dep["units"]
+            assert httpx.post(f"{machine.base_url}/admin/doors/close",
+                              json={"row_id": row_id, "units": units},
+                              timeout=10).status_code == 200
+            Api.sync()
+            dep = Api.deposit_get(dep["deposit_id"]).json()
+            assert dep["state"] == "ACTIVE", dep
+            assert dep["credential"]
+            return dep
+
+        @staticmethod
+        def full_pickup(credential: str):
+            """Drive the whole retrieval handshake through COMPLETED."""
+            view = Api.pickup_wait(credential, sim={"auto_close": False})
+            assert view["state"] == "PICKUP_OPEN", view
+            assert Api.empty(credential).status_code == 200
+            units = view["units"]
+            assert httpx.post(f"{machine.base_url}/admin/doors/close",
+                              json={"row_id": view["row_id"], "units": units},
+                              timeout=10).status_code == 200
+            Api.sync()
+            final = Api.deposit_get(view["deposit_id"]).json()
+            assert final["state"] == "COMPLETED", final
+            return final
+
+        @staticmethod
+        def place(deposit_id: str):
+            return httpx.post(f"{backend.base_url}/deposits/{deposit_id}/place",
+                              timeout=10)
+
+        @staticmethod
+        def cancel(deposit_id: str):
+            return httpx.post(f"{backend.base_url}/deposits/{deposit_id}/cancel",
+                              timeout=10)
+
+        @staticmethod
+        def deposit_get(deposit_id: str):
+            return httpx.get(f"{backend.base_url}/deposits/{deposit_id}", timeout=10)
+
+        @staticmethod
+        def pickup(credential: str, sim=None):
+            payload = {"credential": credential}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/pickups", json=payload, timeout=10)
+
+        @staticmethod
+        def pickup_wait(credential: str, sim=None, timeout: float = 5.0):
+            """Pickup that tolerates 202 PENDING and syncs until the door opens."""
+            resp = Api.pickup(credential, sim=sim)
+            assert resp.status_code in (200, 202), resp.text
+            view = resp.json()
+            deadline = time.time() + timeout
+            while view["state"] == "PICKUP_PENDING" and time.time() < deadline:
+                Api.sync()
+                view = httpx.get(
+                    f"{backend.base_url}/deposits/{view['deposit_id']}", timeout=10
+                ).json()
+            return view
+
+        @staticmethod
+        def empty(credential: str):
+            return httpx.post(f"{backend.base_url}/pickups/empty",
+                              json={"credential": credential}, timeout=10)
+
+        @staticmethod
+        def layout(which: str = "backend"):
+            base = backend.base_url if which == "backend" else machine.base_url
+            return httpx.get(f"{base}/layout", timeout=10).json()
+
+        @staticmethod
+        def exceptions():
+            return httpx.get(f"{backend.base_url}/exceptions", timeout=10).json()
+
+        @staticmethod
+        def machine_requests():
+            return httpx.get(f"{machine.base_url}/requests", timeout=10).json()
+
+        @staticmethod
+        def machine_execute(request_id: str):
+            return httpx.post(
+                f"{machine.base_url}/admin/requests/{request_id}/execute", timeout=10)
+
+        @staticmethod
+        def machine_close(row_id: str, units: list[int], leave_open: bool = False):
+            return httpx.post(f"{machine.base_url}/admin/doors/close",
+                              json={"row_id": row_id, "units": units,
+                                    "leave_open": leave_open}, timeout=10)
+
+        @staticmethod
+        def machine_inject(row_id: str, units: list[int], event_type: str):
+            return httpx.post(f"{machine.base_url}/admin/events",
+                              json={"row_id": row_id, "units": units,
+                                    "event_type": event_type}, timeout=10)
+
+        @staticmethod
+        def machine_raw_event(row_id: str, units: list[int], event_type: str,
+                              seq: int | None = None):
+            payload = {"row_id": row_id, "units": units,
+                       "event_type": event_type}
+            if seq is not None:
+                payload["seq"] = seq
+            return httpx.post(f"{machine.base_url}/admin/events/raw",
+                              json=payload, timeout=10)
+
+        @staticmethod
+        def machine_events(after_seq: int = 0):
+            return httpx.get(f"{machine.base_url}/events",
+                             params={"after_seq": after_seq}, timeout=10).json()
+
+    api_obj = Api()
+    api_obj.machine_handle = machine
+    api_obj.backend_handle = backend
+    return api_obj
