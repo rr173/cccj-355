@@ -38,6 +38,34 @@ REQ_OPEN = "open"
 REQ_RESHAPE = "reshape"
 REQ_AUTO_CLOSE = "auto_close"  # simulator-internal
 
+# ---- Row lifecycle (backend-side, never trusted from the hardware) ----
+ROW_ACTIVE = "ACTIVE"              # normal operation
+ROW_MIGRATING = "MIGRATING"        # source row of an accepted migration; no new deposits
+ROW_MAINTENANCE = "MAINTENANCE"    # out of service; no deposits, no inbound migration
+
+# ---- Whole-row migration batch states ----
+MIG_ACCEPTED = "ACCEPTED"
+MIG_COMPLETED = "COMPLETED"
+
+# ---- Per-item migration stages ----
+# Each item is moved independently; the credential only becomes usable again
+# when the item's stage is DONE (it then points at the target compartment).
+MI_RESERVED = "RESERVED"                              # target reserved, not started
+MI_SOURCE_OPEN_PENDING = "SOURCE_OPEN_PENDING"        # source open command issued
+MI_SOURCE_OPEN = "SOURCE_OPEN"                        # source door confirmed open
+MI_SOURCE_CLOSED_UNCONFIRMED = "SOURCE_CLOSED_UNCONFIRMED"  # closed before takeover
+MI_SOURCE_REOPEN_PENDING = "SOURCE_REOPEN_PENDING"    # staff reopening source
+MI_SOURCE_OPEN_FAILED = "SOURCE_OPEN_FAILED"          # open permanently failed; retryable
+MI_IN_HAND = "IN_HAND"                                # taken over; staff custody
+MI_TARGET_OPEN_PENDING = "TARGET_OPEN_PENDING"        # target open command issued
+MI_TARGET_OPEN = "TARGET_OPEN"                        # target door confirmed open
+MI_TARGET_CLOSED_UNCONFIRMED = "TARGET_CLOSED_UNCONFIRMED"  # closed before placement
+MI_TARGET_REOPEN_PENDING = "TARGET_REOPEN_PENDING"    # staff reopening target
+MI_TARGET_OPEN_FAILED = "TARGET_OPEN_FAILED"          # open permanently failed; retryable
+MI_DONE = "DONE"                                      # item stored at target
+
+MIGRATION_SIDES = ("source", "target")
+
 
 class SimDirective(BaseModel):
     """Test injection carried alongside a normal command. Never used by real hardware."""
@@ -112,6 +140,22 @@ class CloseDoorRequest(BaseModel):
     row_id: str
     units: list[int]
     leave_open: bool = False                 # door-not-closed injection: persist CLOSED event only
+
+
+# ---- Whole-row migration ----
+
+class MigrateRequest(BaseModel):
+    """Staff asks to move every stored item of one row into a set of other rows."""
+
+    source_row_id: str
+    target_row_ids: list[str] = Field(min_length=1)
+    sim: Optional[SimDirective] = None      # optional directive for the first open command
+
+
+class MigrationActionRequest(BaseModel):
+    """One staff step. `sim` may carry the usual fault injection for this open."""
+
+    sim: Optional[SimDirective] = None
 
 
 def validate_partition(partition: list[list[int]], unit_count: int) -> None:

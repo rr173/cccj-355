@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
@@ -28,6 +29,7 @@ from .planning import (
     Compartment,
     build_target_partition,
     choose_compartment,
+    choose_exact_compartment,
     exact_compartment_exists,
 )
 from .schemas import (
@@ -40,6 +42,9 @@ from .schemas import (
     REQ_OPEN,
     REQ_PENDING,
     REQ_RESHAPE,
+    ROW_ACTIVE,
+    ROW_MAINTENANCE,
+    ROW_MIGRATING,
     ST_ACTIVE,
     ST_CANCELLED,
     ST_CANCEL_PENDING,
@@ -54,12 +59,31 @@ from .schemas import (
     TERMINAL_STATES,
     DepositRequest,
     EmptyRequest,
+    MigrationActionRequest,
+    MigrateRequest,
     PickupRequest,
     RowInitRequest,
 )
 
 CMD_DONE = "DONE"
 CMD_FAILED = "FAILED"
+
+# Per-item migration stages (mirrored in schemas.py).
+MI_RESERVED = "RESERVED"
+MI_SOURCE_OPEN_PENDING = "SOURCE_OPEN_PENDING"
+MI_SOURCE_OPEN = "SOURCE_OPEN"
+MI_SOURCE_CLOSED_UNCONFIRMED = "SOURCE_CLOSED_UNCONFIRMED"
+MI_SOURCE_REOPEN_PENDING = "SOURCE_REOPEN_PENDING"
+MI_SOURCE_OPEN_FAILED = "SOURCE_OPEN_FAILED"
+MI_IN_HAND = "IN_HAND"
+MI_TARGET_OPEN_PENDING = "TARGET_OPEN_PENDING"
+MI_TARGET_OPEN = "TARGET_OPEN"
+MI_TARGET_CLOSED_UNCONFIRMED = "TARGET_CLOSED_UNCONFIRMED"
+MI_TARGET_REOPEN_PENDING = "TARGET_REOPEN_PENDING"
+MI_TARGET_OPEN_FAILED = "TARGET_OPEN_FAILED"
+MI_DONE = "DONE"
+MIG_ACCEPTED = "ACCEPTED"
+MIG_COMPLETED = "COMPLETED"
 
 
 class LockerService:
@@ -157,6 +181,54 @@ class LockerService:
                 );
                 """
             )
+            # Additive migration: existing databases keep working unchanged.
+            self._ensure_column(conn, "rows", "status", f"TEXT NOT NULL DEFAULT '{ROW_ACTIVE}'")
+            self._ensure_column(conn, "rows", "migration_id", "TEXT")
+            self._ensure_column(conn, "compartments", "reserved_for", "TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS migrations (
+                    migration_id TEXT PRIMARY KEY,
+                    source_row_id TEXT NOT NULL,
+                    target_row_ids TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    sim TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_migrations_open_source
+                    ON migrations(source_row_id) WHERE state='ACCEPTED';
+                CREATE TABLE IF NOT EXISTS migration_items (
+                    migration_id TEXT NOT NULL,
+                    deposit_id TEXT PRIMARY KEY,
+                    item_index INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    source_row_id TEXT NOT NULL,
+                    source_start INTEGER NOT NULL,
+                    source_end INTEGER NOT NULL,
+                    target_row_id TEXT,
+                    target_start INTEGER NOT NULL,
+                    target_end INTEGER NOT NULL,
+                    stage TEXT NOT NULL,
+                    item_taken INTEGER NOT NULL DEFAULT 0,
+                    item_placed INTEGER NOT NULL DEFAULT 0,
+                    target_reserved INTEGER NOT NULL DEFAULT 0,
+                    credential TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_migration_items_batch
+                    ON migration_items(migration_id, item_index);
+                """
+            )
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str,
+                       ddl: str) -> None:
+        info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        if column not in {row["name"] for row in info}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def start_worker(self) -> None:
         if self._worker and self._worker.is_alive():
@@ -237,6 +309,7 @@ class LockerService:
 
     def _planning_view(self, conn: sqlite3.Connection, row_id: str) -> list[Compartment]:
         blocked = self._pending_open_units(conn, row_id)
+        blocked |= self._reserved_units(conn, row_id)
         view = []
         for comp in self._compartments(conn, row_id):
             units = set(range(comp["start_unit"], comp["end_unit"] + 1))
@@ -286,6 +359,60 @@ class LockerService:
             "UPDATE compartments SET deposit_id=NULL WHERE deposit_id=?", (deposit_id,)
         )
 
+    def _row_status(self, conn: sqlite3.Connection, row_id: str) -> str:
+        row = self._get_row(conn, row_id)
+        return row["status"]
+
+    def _reserved_units(self, conn: sqlite3.Connection, row_id: str,
+                        exclude_migration: str | None = None) -> set[int]:
+        """Units frozen for an accepted migration (as origin or as target).
+
+        Reserved units can never be reshaped, reused, or opened by customer
+        flows: a target reservation keeps its compartment shape fixed until
+        the item is stored there, and a source reservation keeps the item's
+        compartment identifiable while the whole batch is still in progress.
+        """
+        reserved: set[int] = set()
+        for item in conn.execute(
+            "SELECT i.*, m.state AS migration_state FROM migration_items i "
+            "JOIN migrations m ON m.migration_id=i.migration_id "
+            "WHERE i.source_row_id=? OR i.target_row_id=?",
+            (row_id, row_id),
+        ):
+            if exclude_migration and item["migration_id"] == exclude_migration:
+                continue
+            if item["source_row_id"] == row_id and item["migration_state"] == MIG_ACCEPTED:
+                reserved.update(range(item["source_start"], item["source_end"] + 1))
+            if (item["target_row_id"] == row_id and item["target_reserved"]
+                    and item["migration_state"] == MIG_ACCEPTED):
+                reserved.update(range(item["target_start"], item["target_end"] + 1))
+        return reserved
+
+    def _migration_items(self, conn: sqlite3.Connection,
+                         migration_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM migration_items WHERE migration_id=? ORDER BY item_index",
+            (migration_id,),
+        ).fetchall()
+
+    def _get_item(self, conn: sqlite3.Connection, migration_id: str,
+                  deposit_id: str) -> sqlite3.Row:
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE migration_id=? AND deposit_id=?",
+            (migration_id, deposit_id),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404,
+                                detail="deposit is not part of this migration")
+        return item
+
+    def _set_item_stage(self, conn: sqlite3.Connection, deposit_id: str,
+                        stage: str) -> None:
+        conn.execute(
+            "UPDATE migration_items SET stage=?, updated_at=? WHERE deposit_id=?",
+            (stage, time.time(), deposit_id),
+        )
+
     # ------------------------------------------------------------------ setup / queries
     def initialize_row(self, body: RowInitRequest) -> dict:
         with self.lock:
@@ -308,16 +435,24 @@ class LockerService:
         with self.lock, self._connect() as conn:
             result = {}
             for row in conn.execute("SELECT * FROM rows ORDER BY row_id").fetchall():
+                reserved = self._reserved_units(conn, row["row_id"])
                 comps = []
                 for comp in self._compartments(conn, row["row_id"]):
+                    units = list(range(comp["start_unit"], comp["end_unit"] + 1))
                     comps.append({
-                        "units": list(range(comp["start_unit"], comp["end_unit"] + 1)),
+                        "units": units,
                         "door_state": comp["door_state"],
                         "occupied": comp["deposit_id"] is not None,
                         "deposit_id": comp["deposit_id"],
+                        # Frozen by an accepted migration: never reallocatable.
+                        "reserved_for_migration": bool(set(units) & reserved),
                     })
-                result[row["row_id"]] = {"unit_count": row["unit_count"],
-                                         "compartments": comps}
+                result[row["row_id"]] = {
+                    "unit_count": row["unit_count"],
+                    "status": row["status"],
+                    "migration_id": row["migration_id"],
+                    "compartments": comps,
+                }
             return result
 
     def list_deposits(self) -> list[dict]:
@@ -364,21 +499,43 @@ class LockerService:
     def _transmit_command(self, cmd: sqlite3.Row) -> None:
         sim = self._loads(cmd["sim"])
         if cmd["kind"] == REQ_OPEN:
-            self.hw.submit_open(cmd["command_id"], cmd["row_id"],
-                                self._loads(cmd["units"]), sim)
+            result = self.hw.submit_open(cmd["command_id"], cmd["row_id"],
+                                        self._loads(cmd["units"]), sim)
         else:
-            self.hw.submit_reshape(cmd["command_id"], cmd["row_id"],
-                                   self._loads(cmd["partition"]), sim)
+            result = self.hw.submit_reshape(cmd["command_id"], cmd["row_id"],
+                                           self._loads(cmd["partition"]), sim)
+            result = None
         with self._connect() as conn:
             conn.execute("UPDATE commands SET attempts=attempts+1, updated_at=? "
                          "WHERE command_id=?", (time.time(), cmd["command_id"]))
+            if (result is not None and (result.get("status") == REQ_FAILED
+                                        or (isinstance(result.get("status"), str)
+                                            and result["status"].upper() == "FAILED"))):
+                # The submission itself carried the failure: settle at once so
+                # the caller sees a stable, retryable FAILED state.
+                self._settle_submission_failure(conn, cmd, result.get("error"))
+
+    def _settle_submission_failure(self, conn: sqlite3.Connection, cmd: sqlite3.Row,
+                                   error: str | None) -> None:
+        conn.execute(
+            "UPDATE commands SET status=?, error=?, updated_at=? WHERE command_id=?",
+            (CMD_FAILED, error, time.time(), cmd["command_id"]),
+        )
+        refreshed = conn.execute("SELECT * FROM commands WHERE command_id=?",
+                                 (cmd["command_id"],)).fetchone()
+        self._handle_hardware_failure(conn, refreshed)
 
     # ------------------------------------------------------------------ deposit intake
     def deposit(self, body: DepositRequest) -> tuple[int, dict]:
         sim = body.sim.model_dump() if body.sim else None
         with self.lock:
             with self._connect() as conn:
-                self._get_row(conn, body.row_id)
+                row = self._get_row(conn, body.row_id)
+                if row["status"] != ROW_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"row {body.row_id} does not accept deposits ({row['status']})",
+                    )
                 plan = choose_compartment(self._planning_view(conn, body.row_id), body.size)
                 if plan is None:
                     raise HTTPException(
@@ -460,6 +617,553 @@ class LockerService:
                               f"command {command_id} transmit failed: {exc}",
                               cmd["deposit_id"])
 
+    # ------------------------------------------------------------------ migration intake
+    def migrate_row(self, body: MigrateRequest) -> tuple[int, dict]:
+        """Accept a whole-row migration, or reject it leaving the world untouched.
+
+        Preconditions (checked while holding the service lock, so concurrent
+        callers observe a single valid serial order):
+          * the source row exists, is ACTIVE, and has no open migration;
+          * every target row exists, is ACTIVE and is not itself migrating;
+          * no unresolved command / pickup / placement handshake anywhere;
+          * the source row has no unfinished deposits (all are ACTIVE items);
+          * hardware confirms every source door closed;
+          * every item can be given one existing, same-size, empty, confirmed
+            closed, unreserved target compartment *without any reshape*.
+
+        Acceptance then atomically stops source deposits and cancels this
+        batch's pickups by removing credentials and reserving the target
+        compartments for each item.
+        """
+        with self.lock:
+            with self._connect() as conn:
+                self._get_row(conn, body.source_row_id)
+                source_status = self._row_status(conn, body.source_row_id)
+                if source_status != ROW_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"source row {body.source_row_id} is {source_status}",
+                    )
+                target_ids = list(dict.fromkeys(body.target_row_ids))
+                for target in target_ids:
+                    self._get_row(conn, target)
+                    status = self._row_status(conn, target)
+                    if status != ROW_ACTIVE:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"target row {target} cannot receive migrations ({status})",
+                        )
+                    if target == body.source_row_id:
+                        raise HTTPException(status_code=409,
+                                            detail="source row cannot also be a target")
+
+                inbound = conn.execute(
+                    "SELECT 1 FROM migration_items i JOIN migrations m "
+                    "ON m.migration_id=i.migration_id WHERE i.target_row_id=? "
+                    "AND i.target_reserved=1 AND m.state=? LIMIT 1",
+                    (body.source_row_id, MIG_ACCEPTED),
+                ).fetchone()
+                if inbound:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="row still holds inbound migration reservations and cannot "
+                               "be taken out of service",
+                    )
+
+                open_migration = conn.execute(
+                    "SELECT 1 FROM migrations WHERE source_row_id=? AND state=?",
+                    (body.source_row_id, MIG_ACCEPTED),
+                ).fetchone()
+                if open_migration:
+                    raise HTTPException(status_code=409,
+                                        detail="source row already has an open migration")
+                item_reservation = conn.execute(
+                    "SELECT 1 FROM migration_items WHERE source_row_id=? AND stage<>?",
+                    (body.source_row_id, MI_DONE),
+                ).fetchone()
+                if item_reservation:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="source row still holds items reserved by an unfinished migration",
+                    )
+
+                # No handshake may be mid-flight anywhere in the batch rows.
+                for row_id in [body.source_row_id, *target_ids]:
+                    if self._pending_open_units(conn, row_id):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"row {row_id} has an unresolved open command",
+                        )
+                busy = conn.execute(
+                    "SELECT 1 FROM deposits WHERE state IN (?,?,?) LIMIT 1",
+                    (ST_WAIT_OPEN, ST_OPEN, ST_RESHAPE_PENDING),
+                ).fetchone()
+                if busy:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="an unfinished deposit handshake is still in progress",
+                    )
+
+                source_deposits = conn.execute(
+                    "SELECT * FROM deposits WHERE row_id=? ORDER BY created_at, deposit_id",
+                    (body.source_row_id,),
+                ).fetchall()
+                unfinished = [d["deposit_id"] for d in source_deposits
+                              if d["state"] != ST_ACTIVE]
+                if unfinished:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"source row has unfinished deposits: {unfinished}",
+                    )
+
+                try:
+                    health = self.hw.row_health(body.source_row_id)
+                except HardwareError as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"cannot confirm source doors: {exc}",
+                    ) from exc
+                if not health.get("all_doors_closed") or health.get("has_pending_open"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="source row doors are not all confirmed closed",
+                    )
+                self._require_closed_doors(conn, body.source_row_id)
+
+                # Choose every target before mutating anything: the whole batch
+                # must be placeable, otherwise nothing is accepted.
+                assignments: list[tuple[sqlite3.Row, str, int, int]] = []
+                used: dict[str, set[int]] = {row_id: set() for row_id in target_ids}
+                for dep in source_deposits:
+                    placed = False
+                    for target in target_ids:
+                        # Use the exact-fit chooser: migration never reshapes.
+                        view = self._planning_view(conn, target)
+                        taken = used[target]
+                        candidate = choose_exact_compartment(
+                            [Compartment(c.start, c.end, c.empty,
+                                         c.reshapeable and c.start not in taken)
+                             for c in view],
+                            dep["size"],
+                        )
+                        if candidate is not None:
+                            start, end = candidate
+                            used[target].add(start)
+                            assignments.append((dep, target, start, end))
+                            placed = True
+                            break
+                    if not placed:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"no ready compartment of size {dep['size']} for deposit "
+                                f"{dep['deposit_id']}; migration needs the whole batch to fit"
+                            ),
+                        )
+
+                now = time.time()
+                migration_id = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO migrations(migration_id, source_row_id, target_row_ids, "
+                    "state, sim, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (migration_id, body.source_row_id, json.dumps(target_ids),
+                     MIG_ACCEPTED, json.dumps(body.sim.model_dump()) if body.sim else None,
+                     now, now),
+                )
+                conn.execute(
+                    "UPDATE rows SET status=?, migration_id=? WHERE row_id=?",
+                    (ROW_MIGRATING, migration_id, body.source_row_id),
+                )
+                for index, (dep, target, start, end) in enumerate(assignments):
+                    credential = dep["credential"]
+                    conn.execute(
+                        "INSERT INTO migration_items(migration_id, deposit_id, item_index, "
+                        "size, source_row_id, source_start, source_end, target_row_id, "
+                        "target_start, target_end, stage, target_reserved, credential, "
+                        "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (migration_id, dep["deposit_id"], index, dep["size"],
+                         dep["row_id"], dep["start_unit"], dep["end_unit"], target,
+                         start, end, MI_RESERVED, 1, credential, now, now),
+                    )
+                    # Freeze the target compartment: other requests can neither
+                    # occupy nor reshape it. It is not marked as a deposit.
+                    conn.execute(
+                        "UPDATE compartments SET reserved_for=? WHERE row_id=? "
+                        "AND start_unit=? AND end_unit=?",
+                        (migration_id, target, start, end),
+                    )
+                    # This batch's pickups stop immediately at the source.
+                    conn.execute(
+                        "UPDATE deposits SET credential=NULL, updated_at=? "
+                        "WHERE deposit_id=?",
+                        (now, dep["deposit_id"]),
+                    )
+                sim = body.sim.model_dump() if body.sim else None
+                # Acceptance immediately opens the first item's source door; the
+                # item stays paused for the customer until its own handshake ends.
+                first_dep = assignments[0][0]
+                first_units = list(range(first_dep["start_unit"], first_dep["end_unit"] + 1))
+                first_command = self._create_item_open_command(
+                    conn, first_dep["deposit_id"], body.source_row_id, first_units, sim)
+                self._set_item_stage(conn, first_dep["deposit_id"],
+                                     MI_SOURCE_OPEN_PENDING)
+            self._safe_transmit(first_command)
+            self.sync_once()
+            with self._connect() as conn:
+                return 201, self.migration_view(conn, migration_id)
+
+    def _require_closed_doors(self, conn: sqlite3.Connection, row_id: str) -> None:
+        for comp in self._compartments(conn, row_id):
+            if comp["door_state"] != DOOR_CLOSED:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"compartment {comp['start_unit']}-{comp['end_unit']} "
+                           f"of row {row_id} is not confirmed closed",
+                )
+
+    def _create_item_open_command(self, conn: sqlite3.Connection, deposit_id: str,
+                                  row_id: str, units: list[int],
+                                  sim: dict | None) -> str:
+        return self._create_command(conn, deposit_id, REQ_OPEN, row_id, units, sim)
+
+    # ------------------------------------------------------------------ migration views
+    def _item_stage_view(self, item: sqlite3.Row) -> dict:
+        stage = item["stage"]
+        if stage == MI_DONE:
+            custody = "STORED_AT_TARGET"
+        elif stage == MI_IN_HAND:
+            custody = "STAFF"
+        elif stage in (MI_TARGET_OPEN, MI_TARGET_CLOSED_UNCONFIRMED,
+                       MI_TARGET_REOPEN_PENDING, MI_TARGET_OPEN_PENDING):
+            custody = "TARGET_DOOR"
+        else:
+            custody = "SOURCE_DOOR"
+        return {
+            "deposit_id": item["deposit_id"],
+            "item_index": item["item_index"],
+            "size": item["size"],
+            "stage": stage,
+            "custody": custody,
+            "source_row_id": item["source_row_id"],
+            "source_units": list(range(item["source_start"], item["source_end"] + 1)),
+            "target_row_id": item["target_row_id"],
+            "target_units": list(range(item["target_start"], item["target_end"] + 1)),
+            "item_taken": bool(item["item_taken"]),
+            "item_placed": bool(item["item_placed"]),
+            "reserved": bool(item["target_reserved"]),
+            "credential": item["credential"],
+            "credential_usable": stage == MI_DONE and bool(item["credential"]),
+        }
+
+    def migration_view(self, conn: sqlite3.Connection, migration_id: str) -> dict:
+        mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                           (migration_id,)).fetchone()
+        if not mig:
+            raise HTTPException(status_code=404, detail="unknown migration_id")
+        items = [self._item_stage_view(i) for i in self._migration_items(conn, migration_id)]
+        source_status = self._row_status(conn, mig["source_row_id"])
+        counts: dict[str, int] = {}
+        for item in items:
+            counts[item["stage"]] = counts.get(item["stage"], 0) + 1
+        done = sum(1 for i in items if i["stage"] == MI_DONE)
+        remaining = len(items) - done
+        # Everything is explained by an accepted validation and the moving item
+        # being DONE (or there being none left), so the item driver can call
+        # finalize. Completion still additionally requires confirmed emptiness.
+        ready_for_finalize = (
+            mig["state"] == MIG_ACCEPTED
+            and source_status == ROW_MIGRATING
+            and all(i["stage"] == MI_DONE for i in items)
+        )
+        in_progress = [i["deposit_id"] for i in items
+                       if i["stage"] not in (MI_DONE, MI_RESERVED)]
+        return {
+            "migration_id": mig["migration_id"],
+            "source_row_id": mig["source_row_id"],
+            "target_row_ids": self._loads(mig["target_row_ids"]),
+            "state": mig["state"],
+            "source_row_status": source_status,
+            "created_at": mig["created_at"],
+            "updated_at": mig["updated_at"],
+            "completed_at": mig["completed_at"],
+            "items_total": len(items),
+            "items_done": done,
+            "items_remaining": remaining,
+            "stage_counts": counts,
+            # Items still shelved at the source (target compartment reserved).
+            "not_started": [i["deposit_id"] for i in items if i["stage"] == MI_RESERVED],
+            "in_progress": in_progress,
+            "ready_for_finalize": ready_for_finalize,
+            "items": items,
+        }
+
+    def list_migrations(self) -> list[dict]:
+        with self.lock, self._connect() as conn:
+            return [self.migration_view(conn, r["migration_id"]) for r in conn.execute(
+                "SELECT migration_id FROM migrations ORDER BY created_at").fetchall()]
+
+    def migration_detail(self, migration_id: str) -> dict:
+        with self.lock, self._connect() as conn:
+            return self.migration_view(conn, migration_id)
+
+    def migration_item_detail(self, migration_id: str, deposit_id: str) -> dict:
+        with self.lock, self._connect() as conn:
+            return self._item_stage_view(self._get_item(conn, migration_id, deposit_id))
+
+    def item_stages_for_credential(self, credential: str) -> dict:
+        with self.lock, self._connect() as conn:
+            return self._credential_lookup(conn, credential)
+
+    def _credential_lookup(self, conn: sqlite3.Connection, credential: str) -> dict:
+        """Resolve a credential to its deposit, including migration custody.
+
+        Returns a dict:
+          {"status": "unknown" | "migrating" | "available" | "unusable",
+           "deposit_id": ..., "migration": {...} | None, "detail": ...}
+        """
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE credential=?", (credential,)
+        ).fetchone()
+        dep = conn.execute(
+            "SELECT * FROM deposits WHERE credential=?", (credential,)
+        ).fetchone()
+        if item:
+            stage = self._item_stage_view(item)
+            mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                               (item["migration_id"],)).fetchone()
+            if item["stage"] == MI_DONE:
+                return {"status": "available", "deposit_id": item["deposit_id"],
+                        "migration_id": item["migration_id"],
+                        "item": stage,
+                        "migration_state": mig["state"] if mig else None}
+            return {"status": "migrating", "deposit_id": item["deposit_id"],
+                    "migration_id": item["migration_id"], "item": stage,
+                    "migration_state": mig["state"] if mig else None,
+                    "detail": "item is being relocated; use the migration endpoints"}
+        if dep:
+            return {"status": "unusable", "deposit_id": dep["deposit_id"],
+                    "state": dep["state"],
+                    "detail": "credential is not currently usable"}
+        return {"status": "unknown", "deposit_id": None,
+                "detail": "invalid credential"}
+
+    # ------------------------------------------------------------------ migration item actions
+    def _migration_commands(self, conn: sqlite3.Connection, deposit_id: str,
+                            row_id: str, units: list[int]) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM commands WHERE deposit_id=? AND row_id=? AND units=? "
+            "ORDER BY created_at",
+            (deposit_id, row_id, json.dumps(units)),
+        ).fetchall()
+
+    def _issue_item_open(self, conn: sqlite3.Connection, item: sqlite3.Row, row_id: str,
+                         pending_stage: str, sim: dict | None) -> str:
+        if row_id == item["source_row_id"]:
+            units = list(range(item["source_start"], item["source_end"] + 1))
+        else:
+            units = list(range(item["target_start"], item["target_end"] + 1))
+        self._set_item_stage(conn, item["deposit_id"], pending_stage)
+        # The intake directive (e.g. auto_close policy) is inherited only for
+        # the automatic first source open, never for staff-initiated actions.
+        return self._create_item_open_command(conn, item["deposit_id"], row_id, units, sim)
+
+    def _reopen_item_side(self, conn: sqlite3.Connection, item: sqlite3.Row,
+                          row_id: str, failed_stage: str, pending_stage: str,
+                          sim: dict | None) -> tuple[str, bool]:
+        """Reopen one door, retrying the same command ID after a confirmed failure.
+
+        Retrying with the original ID keeps the hardware idempotent and proves
+        to the simulator that this is the same command. A door that merely
+        closed before confirmation was never opened by staff, so the reopen is
+        a new command.
+        """
+        if item["stage"] == failed_stage:
+            units = (list(range(item["source_start"], item["source_end"] + 1))
+                     if row_id == item["source_row_id"]
+                     else list(range(item["target_start"], item["target_end"] + 1)))
+            failed = None
+            for cmd in self._migration_commands(conn, item["deposit_id"], row_id, units):
+                if cmd["status"] == CMD_FAILED and cmd["kind"] == REQ_OPEN:
+                    failed = cmd
+            if failed is not None:
+                self._set_item_stage(conn, item["deposit_id"], pending_stage)
+                # The retry uses the staff-supplied directive (the old one
+                # carries the injected failure); the unit range is unchanged.
+                conn.execute(
+                    "UPDATE commands SET sim=? WHERE command_id=?",
+                    (json.dumps(sim) if sim is not None else None, failed["command_id"]),
+                )
+                return failed["command_id"], True
+        return self._issue_item_open(conn, item, row_id, pending_stage, sim), False
+
+    def _require_staff_may_start_source_open(self, conn: sqlite3.Connection,
+                                             item: sqlite3.Row) -> None:
+        """Later items start only while the source row is still migrating.
+
+        The caller has already required stage RESERVED, which proves this item
+        never had a migration open issued (its own historical deposit commands
+        are not relevant here). The first item is opened by the acceptance
+        itself and is therefore never in RESERVED.
+        """
+        if self._row_status(conn, item["source_row_id"]) != ROW_MIGRATING:
+            raise HTTPException(status_code=409, detail="source row is not migrating")
+
+    def migration_action(self, migration_id: str, deposit_id: str, action: str,
+                         body: MigrationActionRequest) -> dict:
+        """Drive one item one handshake step.
+
+        Actions and their hard preconditions:
+          take           SOURCE_OPEN -> IN_HAND (source door is confirmed open)
+          reopen_source  SOURCE_CLOSED_UNCONFIRMED/SOURCE_OPEN_FAILED -> open source
+          open_target    IN_HAND and every source door confirmed closed -> target open
+          place          TARGET_OPEN -> item in target, target door still open
+          reopen_target  TARGET_CLOSED_UNCONFIRMED/TARGET_OPEN_FAILED -> open target
+        A CLOSED fact arriving before the matching confirmation never advances;
+        it only enables the reopen action instead.
+        """
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                item = self._get_item(conn, migration_id, deposit_id)
+                mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                                   (migration_id,)).fetchone()
+                if mig["state"] != MIG_ACCEPTED:
+                    raise HTTPException(status_code=409,
+                                        detail=f"migration is {mig['state']}")
+                stage = item["stage"]
+                command_id = None
+                reuse = False
+                if action == "take":
+                    if stage != MI_SOURCE_OPEN:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"take requires source door open (state {stage})")
+                    self._require_closed_doors(conn, item["target_row_id"])
+                    conn.execute(
+                        "UPDATE migration_items SET item_taken=1, stage=?, updated_at=? "
+                        "WHERE deposit_id=?",
+                        (MI_IN_HAND, time.time(), deposit_id),
+                    )
+                elif action == "open_target":
+                    if stage != MI_IN_HAND:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"open_target requires staff custody (state {stage})")
+                    # The staff member physically carries the item: no target
+                    # door may open while any source door is still open.
+                    self._require_closed_doors(conn, item["source_row_id"])
+                    command_id = self._issue_item_open(
+                        conn, item, item["target_row_id"], MI_TARGET_OPEN_PENDING, sim)
+                elif action == "place":
+                    if stage != MI_TARGET_OPEN:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"place requires target door open (state {stage})")
+                    if not item["item_taken"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="item was never confirmed taken from the source")
+                    conn.execute(
+                        "UPDATE migration_items SET item_placed=1, updated_at=? "
+                        "WHERE deposit_id=?",
+                        (time.time(), deposit_id),
+                    )
+                elif action == "reopen_source":
+                    if stage not in (MI_SOURCE_CLOSED_UNCONFIRMED, MI_SOURCE_OPEN_FAILED):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"source reopen not applicable in state {stage}")
+                    command_id, reuse = self._reopen_item_side(
+                        conn, item, item["source_row_id"], MI_SOURCE_OPEN_FAILED,
+                        MI_SOURCE_OPEN_PENDING, sim)
+                elif action == "reopen_target":
+                    if stage not in (MI_TARGET_CLOSED_UNCONFIRMED, MI_TARGET_OPEN_FAILED):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"target reopen not applicable in state {stage}")
+                    command_id, reuse = self._reopen_item_side(
+                        conn, item, item["target_row_id"], MI_TARGET_OPEN_FAILED,
+                        MI_TARGET_OPEN_PENDING, sim)
+                else:
+                    raise HTTPException(status_code=400, detail="unknown action")
+            if command_id and reuse:
+                self._retransmit_failed_command(command_id)
+            elif command_id:
+                self._safe_transmit(command_id)
+            self.sync_once()
+            with self._connect() as conn:
+                return {
+                    "migration_id": migration_id,
+                    "item": self._item_stage_view(
+                        self._get_item(conn, migration_id, deposit_id)),
+                    "migration": self.migration_view(conn, migration_id),
+                }
+
+    def start_migration_item(self, migration_id: str, deposit_id: str,
+                             body: MigrationActionRequest) -> dict:
+        """Start moving a RESERVED item (source open). Idempotently refuses repeats."""
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                item = self._get_item(conn, migration_id, deposit_id)
+                mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                                   (migration_id,)).fetchone()
+                if mig["state"] != MIG_ACCEPTED:
+                    raise HTTPException(status_code=409,
+                                        detail=f"migration is {mig['state']}")
+                if item["stage"] != MI_RESERVED:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"item already started (state {item['stage']})")
+                self._require_staff_may_start_source_open(conn, item)
+                command_id = self._issue_item_open(
+                    conn, item, item["source_row_id"], MI_SOURCE_OPEN_PENDING, sim)
+            self._safe_transmit(command_id)
+            self.sync_once()
+            with self._connect() as conn:
+                return {
+                    "migration_id": migration_id,
+                    "item": self._item_stage_view(
+                        self._get_item(conn, migration_id, deposit_id)),
+                    "migration": self.migration_view(conn, migration_id),
+                }
+
+    def finalize_migration(self, migration_id: str) -> dict:
+        """Mark the source row servicable only after proven emptiness.
+
+        Requirements: every item DONE, the physical source row reports every
+        door confirmed closed, and the backend holds no item at the source.
+        Deposits are completed only now, so the customer credential stays
+        unusable until the moving item is genuinely stored at its target.
+        """
+        with self.lock:
+            with self._connect() as conn:
+                mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                                   (migration_id,)).fetchone()
+                if not mig:
+                    raise HTTPException(status_code=404, detail="unknown migration_id")
+                if mig["state"] == MIG_COMPLETED:
+                    return self.migration_view(conn, migration_id)
+                self._finalize_with_conn(conn, mig)
+                return self.migration_view(conn, migration_id)
+
+    def _retransmit_failed_command(self, command_id: str) -> None:
+        """Re-arm a command the hardware previously failed, keeping its ID.
+
+        The backend row goes back to PENDING so normal reconciliation applies;
+        if the submission fails again the hardware reply makes it FAILED again.
+        The staff's compensate directive is applied only by the reconciliation
+        path (never at submission), so the retried command can really succeed.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE commands SET status=?, error=NULL, updated_at=? WHERE command_id=?",
+                (REQ_PENDING, time.time(), command_id),
+            )
+        self._safe_transmit(command_id)
+        # Reconciliation polls the hardware; the request may already be done.
+        self._reconcile_one(command_id)
+
     def _wait_for_progress(self, deposit_id: str, timeout: float) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -521,6 +1225,8 @@ class LockerService:
                     (body.credential,),
                 ).fetchone()
                 if not dep:
+                    # A credential held by a moving item never resolves: its
+                    # value stays secret until it unlocks at the target.
                     raise HTTPException(status_code=404, detail="invalid credential")
                 if dep["state"] in TERMINAL_STATES:
                     raise HTTPException(status_code=410,
@@ -528,6 +1234,11 @@ class LockerService:
                 if dep["state"] != ST_ACTIVE:
                     raise HTTPException(status_code=409,
                                         detail=f"cannot pick up in state {dep['state']}")
+                if self._row_status(conn, dep["row_id"]) != ROW_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"row {dep['row_id']} is out of service for relocation",
+                    )
                 conn.execute(
                     "UPDATE deposits SET state=?, emptied=0, updated_at=? WHERE deposit_id=?",
                     (ST_PICKUP_PENDING, time.time(), dep["deposit_id"]),
@@ -573,6 +1284,10 @@ class LockerService:
         with self.lock:
             self._reconcile_commands()
             self._pull_and_apply_events()
+            try:
+                self.retry_finalize_pending()
+            except Exception:  # pragma: no cover - never break the sync loop
+                pass
 
     def _pull_and_apply_events(self) -> None:
         with self._connect() as conn:
@@ -597,12 +1312,69 @@ class LockerService:
             self._set_meta(conn, "event_watermark", str(max_seq))
 
     def _apply_event(self, conn: sqlite3.Connection, event: dict) -> None:
+        # A migration move preserves the compartment's shape (same size, no
+        # reshape), so a door report may legitimately arrive after the item was
+        # stored at the target and the source reservation was dropped. Resolve
+        # it against the item's source group instead of calling it stale.
+        comp = self._find_compartment(conn, event["row_id"], event["units"])
+        side = self._migration_item_by_side(
+            conn, event["row_id"], event["units"], source=True)
+        if side is not None and side["stage"] == MI_DONE:
+            # Finished batch: log only. A replay must not touch door state of a
+            # compartment that is no longer part of any move.
+            return self._apply_migration_event_without_compartment(
+                conn, event, side)
+        if comp is None and side is not None:
+            return self._apply_migration_event_without_compartment(
+                conn, event, side)
+        return self._apply_event_to_compartment(conn, event, comp)
+
+    def _apply_migration_event_without_compartment(
+            self, conn: sqlite3.Connection, event: dict, item: sqlite3.Row) -> None:
         dup = conn.execute("SELECT 1 FROM event_log WHERE seq=?", (event["seq"],)).fetchone()
         if dup:
             return
+        units = list(event["units"])
+        if item["stage"] == MI_DONE:
+            # The item is stored at its target and the source reservation has
+            # been dropped: keep the report in the log but never rebuild layout.
+            conn.execute(
+                "INSERT INTO event_log(seq, row_id, units, event_type, request_id, applied, "
+                "reason, created_at, processed_at) VALUES (?,?,?,?,?,0,?,?,?)",
+                (event["seq"], event["row_id"], json.dumps(units), event["event_type"],
+                 event["request_id"],
+                 "stale: item already stored at its target", event["created_at"],
+                 time.time()),
+            )
+            return
+        # Reinstall the source group as an empty, closed phantom compartment so
+        # the monotonic cursor logic stays uniform; it disappears at finalize.
+        # Never create one that would overlap a real compartment.
+        overlap = conn.execute(
+            "SELECT 1 FROM compartments WHERE row_id=? AND start_unit<=? AND end_unit>=?",
+            (event["row_id"], units[-1], units[0]),
+        ).fetchone()
+        if overlap:
+            self._anomaly(conn, "STALE_EVENT",
+                          f"event {event['seq']} for {event['row_id']} {units} overlaps "
+                          f"a current compartment; ignored")
+            return
+        conn.execute(
+            "INSERT INTO compartments(row_id, start_unit, end_unit, door_state, reserved_for) "
+            "VALUES (?,?,?,?,?)",
+            (event["row_id"], units[0], units[-1], DOOR_CLOSED, item["migration_id"]),
+        )
+        phantom = self._find_compartment(conn, event["row_id"], units)
+        if phantom is None or phantom["deposit_id"] is not None:
+            self._anomaly(conn, "STALE_EVENT",
+                          f"event {event['seq']} for {event['row_id']} {units} ignored")
+            return
+        return self._apply_event_to_compartment(conn, event, phantom)
+
+    def _apply_event_to_compartment(self, conn: sqlite3.Connection, event: dict,
+                                    comp: sqlite3.Row | None) -> None:
         units = event["units"]
         start, end = units[0], units[-1]
-        comp = self._find_compartment(conn, event["row_id"], units)
         if comp is None:
             # The physical group no longer exists: a reshape happened in between.
             conn.execute(
@@ -655,6 +1427,9 @@ class LockerService:
             (DOOR_OPEN, comp["row_id"], comp["start_unit"]),
         )
         deposit_id = comp["deposit_id"]
+        item = self._migration_item_for_event(conn, event, deposit_id)
+        if item is not None:
+            return self._apply_migration_opened(conn, item, event)
         if deposit_id is None:
             self._anomaly(conn, "DOOR_OPEN_EMPTY",
                           f"OPENED event {event['seq']} for empty compartment "
@@ -696,6 +1471,9 @@ class LockerService:
             (DOOR_CLOSED, comp["row_id"], comp["start_unit"]),
         )
         deposit_id = comp["deposit_id"]
+        item = self._migration_item_for_event(conn, event, deposit_id)
+        if item is not None:
+            return self._apply_migration_closed(conn, item, event)
         if deposit_id is None:
             self._anomaly(conn, "DOOR_CLOSE_EMPTY",
                           f"CLOSED event {event['seq']} for empty compartment "
@@ -733,6 +1511,257 @@ class LockerService:
                       f"CLOSED event {event['seq']} while deposit in state {state}",
                       deposit_id)
         return f"applied: unexpected CLOSED in state {state}"
+
+    # ------------------------------------------------------------------ migration event handling
+    def _migration_item_for_group(self, conn: sqlite3.Connection, row_id: str,
+                                  units: list[int]) -> sqlite3.Row | None:
+        """The migration item (if any) whose source or target *is* this group.
+
+        Matching is by exact unit range on the correct side, so a late report
+        for a group that was reshaped away, or a same-numbered unit on the
+        other side, can never drive another item.
+        """
+        units = list(units)
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE source_row_id=? AND source_start=? "
+            "AND source_end=? AND stage IN (?,?,?,?)",
+            (row_id, units[0], units[-1], MI_SOURCE_OPEN_PENDING, MI_SOURCE_OPEN,
+             MI_SOURCE_CLOSED_UNCONFIRMED, MI_SOURCE_REOPEN_PENDING),
+        ).fetchone()
+        if item:
+            return item
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE target_row_id=? AND target_start=? "
+            "AND target_end=? AND stage IN (?,?,?,?,?)",
+            (row_id, units[0], units[-1], MI_TARGET_OPEN_PENDING, MI_TARGET_OPEN,
+             MI_TARGET_CLOSED_UNCONFIRMED, MI_TARGET_REOPEN_PENDING,
+             MI_TARGET_OPEN_FAILED),
+        ).fetchone()
+        if item:
+            return item
+        # The item is physically stored at its target (stage DONE): its deposit
+        # now owns that compartment, and any later report is handled by the
+        # ordinary deposit flow so a customer pickup works unchanged.
+        return None
+
+    def _migration_item_by_side(self, conn: sqlite3.Connection, row_id: str,
+                                units: list[int], source: bool) -> sqlite3.Row | None:
+        """Any migration item whose exact source (or target) group this is."""
+        units = list(units)
+        if source:
+            return conn.execute(
+                "SELECT * FROM migration_items WHERE source_row_id=? AND source_start=? "
+                "AND source_end=? ORDER BY created_at DESC",
+                (row_id, units[0], units[-1]),
+            ).fetchone()
+        return conn.execute(
+            "SELECT * FROM migration_items WHERE target_row_id=? AND target_start=? "
+            "AND target_end=? ORDER BY created_at DESC",
+            (row_id, units[0], units[-1]),
+        ).fetchone()
+
+    def _migration_item_for_event(self, conn: sqlite3.Connection, event: dict,
+                                  deposit_id: str | None) -> sqlite3.Row | None:
+        """Decide whether a door report belongs to an in-flight migration item.
+
+        Migration takes precedence over the ordinary deposit flow for its own
+        deposit: its source compartment is still owned by the original deposit
+        row, yet an OPENED/CLOSED fact there must drive the relocation, not the
+        customer states. After the item is stored at its target (DONE) the
+        deposit record lives on the target and the normal pickup flow applies.
+
+        Matching requires the item's stage to expect that side, so a report for
+        a group that merely coincides with a not-yet-started item's future
+        target never hijacks it.
+        """
+        row_id, units = event["row_id"], list(event["units"])
+        item = (self._migration_item_for_group(conn, row_id, units)
+                or self._migration_item_by_side(conn, row_id, units,
+                                                source=event["event_type"] == EV_CLOSED))
+        if item is not None and item["stage"] != MI_DONE:
+            return item
+        # Not an in-flight migration group: treat it as an ordinary deposit
+        # report. The caller then applies the normal (possibly unexpected)
+        # state transition with the deposit that owns the compartment.
+        return None
+
+    def _apply_migration_opened(self, conn: sqlite3.Connection, item: sqlite3.Row,
+                                event: dict) -> str:
+        stage = item["stage"]
+        row_id = event["row_id"]
+        if stage == MI_DONE:
+            return "applied: door opened for an item already stored at target"
+        if row_id == item["source_row_id"] and stage in (
+                MI_SOURCE_OPEN_PENDING, MI_SOURCE_REOPEN_PENDING):
+            self._set_item_stage(conn, item["deposit_id"], MI_SOURCE_OPEN)
+            return "applied: migration source opened"
+        if row_id == item["target_row_id"] and stage in (
+                MI_TARGET_OPEN_PENDING, MI_TARGET_REOPEN_PENDING):
+            self._set_item_stage(conn, item["deposit_id"], MI_TARGET_OPEN)
+            return "applied: migration target opened"
+        if row_id == item["source_row_id"] and stage in (
+                MI_SOURCE_OPEN, MI_SOURCE_CLOSED_UNCONFIRMED):
+            # Repeated/late source open: the item is still guarded by custody.
+            return "applied: source reopened; still awaiting takeover"
+        if row_id == item["target_row_id"] and stage in (
+                MI_TARGET_OPEN, MI_TARGET_CLOSED_UNCONFIRMED):
+            return "applied: target reopened; still awaiting placement"
+        self._anomaly(conn, "UNEXPECTED_MIGRATION_OPEN",
+                      f"OPENED event {event['seq']} for row {row_id} {event['units']} "
+                      f"while migration item {item['deposit_id']} is in {stage}",
+                      None)
+        return f"applied: unexpected migration OPENED in stage {stage}"
+
+    def _apply_migration_closed(self, conn: sqlite3.Connection, item: sqlite3.Row,
+                                event: dict) -> str:
+        stage = item["stage"]
+        row_id = event["row_id"]
+        deposit_id = item["deposit_id"]
+        if row_id == item["source_row_id"]:
+            if stage == MI_SOURCE_OPEN:
+                if not item["item_taken"]:
+                    # Closed before staff confirmed taking the item: hold the
+                    # item, allow a source reopen, never advance.
+                    self._set_item_stage(conn, deposit_id, MI_SOURCE_CLOSED_UNCONFIRMED)
+                    return "applied: source closed before takeover -> reopen allowed"
+                # Item is in staff custody; the source being shut is exactly the
+                # precondition for opening the target.
+                return "applied: source closed with item in custody"
+            if stage == MI_SOURCE_OPEN_PENDING:
+                return "applied: source open command still unresolved; no advance"
+            if stage in (MI_SOURCE_CLOSED_UNCONFIRMED, MI_SOURCE_REOPEN_PENDING):
+                return "applied: source remains closed before takeover"
+            if stage in (MI_IN_HAND, MI_TARGET_OPEN, MI_TARGET_CLOSED_UNCONFIRMED,
+                         MI_TARGET_REOPEN_PENDING, MI_TARGET_OPEN_PENDING,
+                         MI_TARGET_OPEN_FAILED, MI_DONE):
+                return "applied: source closed after takeover (item already moved on)"
+            self._anomaly(conn, "UNEXPECTED_MIGRATION_CLOSE",
+                          f"source CLOSED event {event['seq']} in stage {stage}",
+                          deposit_id)
+            return f"applied: unexpected source CLOSED in stage {stage}"
+        if row_id == item["target_row_id"]:
+            if stage == MI_TARGET_OPEN:
+                if not item["item_placed"]:
+                    self._set_item_stage(conn, deposit_id, MI_TARGET_CLOSED_UNCONFIRMED)
+                    return "applied: target closed before placement -> reopen allowed"
+                self._complete_migration_item(conn, item)
+                return "applied: item stored at target, credential restored"
+            if stage == MI_TARGET_OPEN_PENDING:
+                return "applied: target open command still unresolved; no advance"
+            if stage in (MI_TARGET_CLOSED_UNCONFIRMED, MI_TARGET_REOPEN_PENDING):
+                return "applied: target remains closed before placement"
+            if stage == MI_DONE:
+                return "applied: target door closed for an item already stored"
+            self._anomaly(conn, "UNEXPECTED_MIGRATION_CLOSE",
+                          f"target CLOSED event {event['seq']} in stage {stage}",
+                          deposit_id)
+            return f"applied: unexpected target CLOSED in stage {stage}"
+        return "applied: migration event for unrelated row"
+
+    def _complete_migration_item(self, conn: sqlite3.Connection, item: sqlite3.Row) -> None:
+        deposit_id = item["deposit_id"]
+        now = time.time()
+        # Move the deposit record to the target so an ordinary pickup opens the
+        # right physical compartment; the credential value itself is unchanged.
+        conn.execute(
+            "UPDATE deposits SET row_id=?, start_unit=?, end_unit=?, state=?, "
+            "credential=?, updated_at=? WHERE deposit_id=?",
+            (item["target_row_id"], item["target_start"], item["target_end"],
+             ST_ACTIVE, item["credential"], now, deposit_id),
+        )
+        conn.execute(
+            "UPDATE compartments SET deposit_id=NULL WHERE row_id=? AND deposit_id=?",
+            (item["source_row_id"], deposit_id),
+        )
+        conn.execute(
+            "UPDATE compartments SET deposit_id=? WHERE row_id=? AND start_unit=?",
+            (deposit_id, item["target_row_id"], item["target_start"]),
+        )
+        # Target reservation has served its purpose; the deposit now owns it.
+        conn.execute(
+            "UPDATE compartments SET reserved_for=NULL WHERE row_id=? AND start_unit=?",
+            (item["target_row_id"], item["target_start"]),
+        )
+        # Source reservation is kept until the whole row is proven empty.
+        conn.execute(
+            "UPDATE migration_items SET stage=?, target_reserved=0, updated_at=? "
+            "WHERE deposit_id=?",
+            (MI_DONE, now, deposit_id),
+        )
+        self._maybe_finalize_migration(conn, item["migration_id"])
+
+    def _maybe_finalize_migration(self, conn: sqlite3.Connection, migration_id: str) -> None:
+        mig = conn.execute("SELECT * FROM migrations WHERE migration_id=?",
+                           (migration_id,)).fetchone()
+        if not mig or mig["state"] != MIG_ACCEPTED:
+            return
+        conn.commit()
+        items = self._migration_items(conn, migration_id)
+        if any(i["stage"] != MI_DONE for i in items):
+            return
+        # Every item is stored on the target side. Emptiness of the source row
+        # is validated by finalize_migration (hardware doors + no deposits).
+        try:
+            self._finalize_with_conn(conn, mig)
+        except HTTPException as exc:
+            self._anomaly(conn, "MIGRATION_FINALIZE_PENDING",
+                          f"migration {migration_id} ready; source not yet proven empty: "
+                          f"{exc.detail}", None)
+
+    def retry_finalize_pending(self) -> None:
+        """Finish batches whose last item completed before the row was proven empty."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM migrations WHERE state=?", (MIG_ACCEPTED,)
+            ).fetchall()
+        for mig in rows:
+            with self._connect() as conn:
+                items = self._migration_items(conn, mig["migration_id"])
+                if items and all(i["stage"] == MI_DONE for i in items):
+                    try:
+                        self._finalize_with_conn(conn, mig)
+                    except HTTPException:
+                        pass
+
+    def _finalize_with_conn(self, conn: sqlite3.Connection,
+                            mig: sqlite3.Row) -> None:
+        migration_id = mig["migration_id"]
+        items = self._migration_items(conn, migration_id)
+        not_done = [i["deposit_id"] for i in items if i["stage"] != MI_DONE]
+        if not_done:
+            raise HTTPException(
+                status_code=409,
+                detail=f"items still not stored at target: {not_done}")
+        try:
+            health = self.hw.row_health(mig["source_row_id"])
+        except HardwareError as exc:
+            raise HTTPException(status_code=503,
+                                detail=f"cannot confirm empty row: {exc}") from exc
+        if not health.get("all_doors_closed") or health.get("has_pending_open"):
+            raise HTTPException(status_code=409,
+                                detail="source row doors are not all confirmed closed")
+        self._require_closed_doors(conn, mig["source_row_id"])
+        occupied = conn.execute(
+            "SELECT deposit_id FROM deposits WHERE row_id=?",
+            (mig["source_row_id"],),
+        ).fetchone()
+        if occupied:
+            raise HTTPException(status_code=409,
+                                detail="source row still holds deposits")
+        now = time.time()
+        conn.execute(
+            "DELETE FROM compartments WHERE row_id=? AND reserved_for=?",
+            (mig["source_row_id"], migration_id),
+        )
+        conn.execute(
+            "UPDATE migrations SET state=?, updated_at=?, completed_at=? "
+            "WHERE migration_id=?",
+            (MIG_COMPLETED, now, now, migration_id),
+        )
+        conn.execute(
+            "UPDATE rows SET status=?, migration_id=NULL WHERE row_id=?",
+            (ROW_MAINTENANCE, mig["source_row_id"]),
+        )
 
     # ------------------------------------------------------------------ command reconciliation
     def _reconcile_commands(self) -> None:
@@ -784,16 +1813,66 @@ class LockerService:
                     f"group {units}; no state changed",
                     cmd["deposit_id"],
                 )
+                # Even a late result must not stall a migration: if the group is
+                # gone, the door facts will never come either.
+                self._recover_migration_open(conn, cmd)
                 return
             followup_open = self._advance_after_success(conn, cmd)
         if followup_open:
+            # Transmit only after the creating transaction is committed, so the
+            # command row is visible to the transmit path.
             self._safe_transmit(followup_open)
+
+    def _recover_migration_open(self, conn: sqlite3.Connection, cmd: sqlite3.Row) -> None:
+        """Place a migration item whose open command can no longer produce facts."""
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE deposit_id=? AND stage IN (?,?,?,?,?)",
+            (cmd["deposit_id"], MI_SOURCE_OPEN_PENDING, MI_TARGET_OPEN_PENDING,
+             MI_SOURCE_OPEN_FAILED, MI_TARGET_OPEN_FAILED, MI_SOURCE_REOPEN_PENDING),
+        ).fetchone()
+        if not item:
+            return
+        if item["stage"] == MI_TARGET_OPEN_PENDING:
+            # The target group is gone: the door may be physically open already.
+            self._set_item_stage(conn, item["deposit_id"], MI_TARGET_OPEN)
+        else:
+            self._set_item_stage(conn, item["deposit_id"], MI_SOURCE_OPEN_FAILED)
+        self._anomaly(conn, "MIGRATION_GROUP_GONE",
+                      f"migration item {item['deposit_id']} open command {cmd['command_id']} "
+                      f"targets a group that no longer exists", item["deposit_id"])
+
+    def _handle_migration_failure(self, conn: sqlite3.Connection,
+                                  cmd: sqlite3.Row) -> None:
+        item = conn.execute(
+            "SELECT * FROM migration_items WHERE deposit_id=? AND stage IN (?,?,?,?,?)",
+            (cmd["deposit_id"], MI_SOURCE_OPEN_PENDING, MI_TARGET_OPEN_PENDING,
+             MI_SOURCE_OPEN_FAILED, MI_TARGET_OPEN_FAILED, MI_SOURCE_REOPEN_PENDING),
+        ).fetchone()
+        if not item:
+            return
+        if item["stage"] in (MI_SOURCE_OPEN_PENDING, MI_SOURCE_OPEN_FAILED,
+                             MI_SOURCE_REOPEN_PENDING):
+            self._set_item_stage(conn, item["deposit_id"], MI_SOURCE_OPEN_FAILED)
+        else:
+            self._set_item_stage(conn, item["deposit_id"], MI_TARGET_OPEN_FAILED)
+        # Unlike deposits, a migration failure is never terminal: the staff may
+        # retry the very same open. Space and custody stay exactly as they are.
+        self._anomaly(conn, "MIGRATION_OPEN_FAILED",
+                      f"migration open {cmd['command_id']} failed: {cmd['error']}; "
+                      f"retry via reopen action", item["deposit_id"])
 
     def _handle_hardware_failure(self, conn: sqlite3.Connection, cmd: sqlite3.Row) -> None:
         deposit_id = cmd["deposit_id"]
         self._anomaly(conn, "COMMAND_FAILED",
                       f"{cmd['kind']} command {cmd['command_id']} failed: {cmd['error']}",
                       deposit_id)
+        in_migration = conn.execute(
+            "SELECT 1 FROM migration_items WHERE deposit_id=? AND stage<>?",
+            (deposit_id, MI_DONE),
+        ).fetchone()
+        if in_migration:
+            self._handle_migration_failure(conn, cmd)
+            return
         if cmd["kind"] == REQ_RESHAPE:
             dep = self._get_deposit(conn, deposit_id)
             snapshot = self._loads(dep["reshape_snapshot"]) or []
@@ -912,6 +1991,46 @@ def create_backend_app(db_path: str, hardware_base_url: str,
     @app.get("/exceptions")
     def exceptions():
         return service.exceptions()
+
+    # ------------------------------------------------------------------ migration API
+    @app.post("/migrations", status_code=201)
+    def create_migration(body: MigrateRequest):
+        status, view = service.migrate_row(body)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.get("/migrations")
+    def list_migrations():
+        return service.list_migrations()
+
+    @app.get("/migrations/{migration_id}")
+    def migration_detail(migration_id: str):
+        return service.migration_detail(migration_id)
+
+    @app.get("/migrations/{migration_id}/items/{deposit_id}")
+    def migration_item_detail(migration_id: str, deposit_id: str):
+        return service.migration_item_detail(migration_id, deposit_id)
+
+    @app.post("/migrations/{migration_id}/items/{deposit_id}/start")
+    def start_migration_item(migration_id: str, deposit_id: str,
+                             body: MigrationActionRequest | None = None):
+        return service.start_migration_item(
+            migration_id, deposit_id, body or MigrationActionRequest())
+
+    @app.post("/migrations/{migration_id}/items/{deposit_id}/{action}")
+    def migration_action(migration_id: str, deposit_id: str, action: str,
+                         body: MigrationActionRequest | None = None):
+        if action == "start":
+            raise HTTPException(status_code=400, detail="use the /start endpoint")
+        return service.migration_action(
+            migration_id, deposit_id, action, body or MigrationActionRequest())
+
+    @app.post("/migrations/{migration_id}/finalize")
+    def finalize_migration(migration_id: str):
+        return service.finalize_migration(migration_id)
+
+    @app.get("/credential-status")
+    def credential_status(credential: str):
+        return service.item_stages_for_credential(credential)
 
     @app.post("/admin/sync")
     def force_sync():

@@ -129,22 +129,66 @@ def build_target_partition(current: list[Compartment], start: int, end: int) -> 
     target keeps its outside portion as one contiguous compartment, so only the
     walls actually needed to free the target are touched (minimal adjustment).
     """
+    return build_partition_with_targets(current, [(start, end)])[0]
+
+
+def choose_exact_compartment(compartments: list[Compartment],
+                             size: int) -> tuple[int, int] | None:
+    """Pick the best *existing* compartment that is exactly `size` units big.
+
+    Migration never adjusts partitions, so unlike `choose_compartment` this only
+    considers compartments that already exist as one whole unit range. Among
+    eligible compartments (empty, door confirmed closed, no pending open command)
+    the smallest start unit wins, so the result is deterministic and a repeat
+    request reserves the very same compartment.
+    """
+    if size <= 0:
+        return None
+    eligible = [c for c in compartments
+                if c.reshapeable and c.empty and c.size == size]
+    if not eligible:
+        return None
+    best = min(eligible, key=lambda c: c.start)
+    return best.start, best.end
+
+
+def build_partition_with_targets(current: list[Compartment],
+                                 targets: list[tuple[int, int]]) -> tuple[list[list[int]], int]:
+    """Partition after freeing several targets that do not overlap each other.
+
+    Returns (partition, wall_change_count) where the wall change is measured
+    against the current layout. Cutting a group of adjacent units out of one
+    larger compartment adds walls; merging adjacent units removes walls.
+    """
+    unit_count = current[-1].end
+    ordered_targets = sorted(set(targets))
+    for start, end in ordered_targets:
+        if start < 1 or end > unit_count or end < start:
+            raise ValueError("target outside the row")
+    for (_, prev_end), (next_start, _) in zip(ordered_targets, ordered_targets[1:]):
+        if next_start <= prev_end:
+            raise ValueError("overlapping targets")
+
+    target_units = {u for start, end in ordered_targets for u in range(start, end + 1)}
     result: list[list[int]] = []
-    target_units = set(range(start, end + 1))
     for comp in sorted(current, key=lambda c: c.start):
-        if comp.end < start or comp.start > end:
-            result.append(comp.units)
+        units = comp.units
+        if not (set(units) & target_units):
+            result.append(units)
             continue
-        if comp.start >= start and comp.end <= end:
-            continue  # fully absorbed into the target compartment
-        # Cut by the target: retain each outside portion contiguously.
-        left = [u for u in comp.units if u < start]
-        right = [u for u in comp.units if u > end]
-        if left:
-            result.append(left)
-        if right:
-            result.append(right)
-    result.append(list(range(start, end + 1)))
+        # Keep the units of this compartment that are not part of a target,
+        # split at every target boundary so every remaining run is contiguous.
+        run: list[int] = []
+        for unit in units:
+            if unit in target_units:
+                if run:
+                    result.append(run)
+                    run = []
+            else:
+                run.append(unit)
+        if run:
+            result.append(run)
+    result.extend(list(range(start, end + 1)) for start, end in ordered_targets)
     partition = sorted(result, key=lambda part: part[0])
-    validate_partition(partition, current[-1].end)
-    return partition
+    validate_partition(partition, unit_count)
+    return partition, partition_wall_diff(current, partition)

@@ -204,9 +204,36 @@ class MachineService:
                 }
             return result
 
+    def row_health(self, row_id: str) -> dict:
+        """Physical facts used by the migration intake preconditions.
+
+        Reports, per current compartment, whether its door is confirmed closed
+        and whether any open command is still unresolved. Occupancy is a
+        management concept and deliberately absent here.
+        """
+        with self.lock, self._connect() as conn:
+            self._get_row(conn, row_id)
+            compartments = []
+            for comp in self._compartments(conn, row_id):
+                units = set(range(comp["start_unit"], comp["end_unit"] + 1))
+                compartments.append({
+                    "units": sorted(units),
+                    "door_state": comp["door_state"],
+                    "door_closed": comp["door_state"] == DOOR_CLOSED,
+                    "pending_open": self._has_pending_open(conn, row_id, units),
+                })
+            return {"row_id": row_id, "compartments": compartments,
+                    "all_doors_closed": all(c["door_closed"] for c in compartments),
+                    "has_pending_open": any(c["pending_open"] for c in compartments)}
+
     # ------------------------------------------------------------------ command intake
     def submit_request(self, body: OpenRequest | ReshapeRequest) -> tuple[dict, bool]:
-        """Returns (request view, response_lost). Re-posting the same ID is idempotent."""
+        """Returns (request view, response_lost). Re-posting the same ID is idempotent.
+
+        A failed open may be retried by re-posting the same request ID: the
+        simulator re-arms the very same durable command instead of creating a
+        second one, so the hardware side stays idempotent too.
+        """
         if body.kind not in (REQ_OPEN, REQ_RESHAPE):
             raise HTTPException(status_code=400, detail="unsupported request kind")
         sim = (body.sim.model_dump() if body.sim else {})
@@ -217,6 +244,20 @@ class MachineService:
                 "SELECT * FROM requests WHERE request_id=?", (body.request_id,)
             ).fetchone()
             if existing:
+                if (existing["status"] == REQ_FAILED and existing["kind"] == REQ_OPEN
+                        and body.kind == REQ_OPEN and self._loads(existing["payload"]) == payload):
+                    # Same command, same payload, previously failed: retry it
+                    # with the directives supplied now (the caller decides
+                    # whether the retry may succeed).
+                    run_after = _now() + float(sim.get("delay_seconds") or 0.0)
+                    conn.execute(
+                        "UPDATE requests SET sim=?, status=?, error=NULL, run_after=? "
+                        "WHERE request_id=?",
+                        (json.dumps(sim), REQ_PENDING, run_after, body.request_id),
+                    )
+                    return self._request_view(conn.execute(
+                        "SELECT * FROM requests WHERE request_id=?",
+                        (body.request_id,)).fetchone()), False
                 view = self._request_view(existing)
                 # Simulated lost response: retry may now observe the finished work.
                 lost = existing["status"] == REQ_EXECUTED and self._loads(existing["sim"]).get("lose_response")
@@ -510,6 +551,10 @@ def create_machine_app(db_path: str, start_background_worker: bool = True) -> Fa
     @app.get("/layout")
     def layout():
         return service.layout()
+
+    @app.get("/rows/{row_id}/health")
+    def row_health(row_id: str):
+        return service.row_health(row_id)
 
     @app.post("/requests")
     def submit(body: OpenRequest | ReshapeRequest):

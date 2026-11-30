@@ -35,6 +35,15 @@ class HardwareClient:
         resp.raise_for_status()
         return resp.json()
 
+    def row_health(self, row_id: str) -> dict:
+        """Physical door / pending-command facts for one row (read-only)."""
+        try:
+            resp = self._client.get(f"/rows/{row_id}/health")
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise HardwareError(f"row_health transport error: {exc}") from exc
+        return resp.json()
+
     def submit_open(self, request_id: str, row_id: str, units: list[int],
                     sim: dict | None = None) -> dict:
         return self._submit({

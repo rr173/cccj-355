@@ -239,6 +239,74 @@ def api(stack):
             return httpx.get(f"{machine.base_url}/events",
                              params={"after_seq": after_seq}, timeout=10).json()
 
+        # ---------------------------------------------------------- migration
+        @staticmethod
+        def migrate(source: str, targets: list[str], sim=None):
+            payload = {"source_row_id": source, "target_row_ids": targets}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/migrations", json=payload, timeout=15)
+
+        @staticmethod
+        def migration_get(migration_id: str):
+            return httpx.get(f"{backend.base_url}/migrations/{migration_id}", timeout=10)
+
+        @staticmethod
+        def migration_item(migration_id: str, deposit_id: str) -> dict:
+            view = Api.migration_get(migration_id).json()
+            return next(i for i in view["items"] if i["deposit_id"] == deposit_id)
+
+        @staticmethod
+        def migration_action(migration_id: str, deposit_id: str, action: str,
+                             sim=None):
+            payload = {}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(
+                f"{backend.base_url}/migrations/{migration_id}/items/{deposit_id}/{action}",
+                json=payload, timeout=15)
+
+        @staticmethod
+        def migration_start(migration_id: str, deposit_id: str, sim=None):
+            payload = {}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(
+                f"{backend.base_url}/migrations/{migration_id}/items/{deposit_id}/start",
+                json=payload, timeout=15)
+
+        @staticmethod
+        def migration_finalize(migration_id: str):
+            return httpx.post(f"{backend.base_url}/migrations/{migration_id}/finalize",
+                              timeout=10)
+
+        @staticmethod
+        def wait_migration_item(migration_id: str, deposit_id: str, stages,
+                                timeout: float = 5.0) -> dict:
+            if isinstance(stages, str):
+                stages = {stages}
+            deadline = time.time() + timeout
+            item = None
+            while time.time() < deadline:
+                Api.sync()
+                item = Api.migration_item(migration_id, deposit_id)
+                if item["stage"] in stages:
+                    return item
+                time.sleep(0.05)
+            raise AssertionError(f"item stuck in {item['stage'] if item else None}")
+
+        @staticmethod
+        def credential_status(credential: str):
+            return httpx.get(f"{backend.base_url}/credential-status",
+                             params={"credential": credential}, timeout=10)
+
+        @staticmethod
+        def reserve_target(row_id: str, size: int):
+            """Leave one empty compartment of `size` in `row_id` via a throwaway deposit."""
+            temp = Api.full_deposit(size, row_id=row_id)
+            Api.full_pickup(temp["credential"])
+            return temp["units"]
+
     api_obj = Api()
     api_obj.machine_handle = machine
     api_obj.backend_handle = backend

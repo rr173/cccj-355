@@ -10,8 +10,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from locker.planning import (
     Compartment,
+    build_partition_with_targets,
     build_target_partition,
     choose_compartment,
+    choose_exact_compartment,
     exact_compartment_exists,
     reshape_cost,
 )  # noqa: E402
@@ -114,3 +116,43 @@ def test_build_target_partition_invalid_partition_rejected():
         from locker.schemas import validate_partition
 
         validate_partition([[1, 1], [3, 3]], 3)
+
+
+# ---------------------------------------------------------------- migration placement
+def test_exact_compartment_requires_same_size_and_ready_state():
+    compartments = [c(1, 3), c(4, 4), c(5, 5, empty=True, reshapeable=False)]
+    # Nothing of size 2 exists as a whole compartment: migration must not merge.
+    assert choose_exact_compartment(compartments, 2) is None
+    # Size 3 fits [1..3]; size 1 may only use the ready singleton 4 (5 has an
+    # unconfirmed door / pending command).
+    assert choose_exact_compartment(compartments, 3) == (1, 3)
+    assert choose_exact_compartment(compartments, 1) == (4, 4)
+
+
+def test_exact_compartment_ignores_occupied_and_picks_smallest_start():
+    compartments = [
+        c(1, 2, empty=False, reshapeable=False),
+        c(3, 4), c(5, 6),
+    ]
+    # Occupied [1,2] is not available; ties go to the smallest start unit so a
+    # repeated request reserves the same compartment.
+    assert choose_exact_compartment(compartments, 2) == (3, 4)
+
+
+def test_partition_with_multiple_targets_cuts_only_needed_walls():
+    # Row of three singletons; free [1] and [3] (already singletons) -> 0 change.
+    current = [c(1, 1), c(2, 2), c(3, 3)]
+    partition, walls = build_partition_with_targets(current, [(1, 1), (3, 3)])
+    assert partition == [[1], [2], [3]]
+    assert walls == 0
+    # Free [2] and [3] from one size-3 compartment: merge them into [2..3],
+    # adding exactly the wall that separates unit 1 from the rest.
+    current = [c(1, 3)]
+    partition, walls = build_partition_with_targets(current, [(2, 3)])
+    assert partition == [[1], [2, 3]]
+    assert walls == 1
+
+
+def test_partition_with_multiple_targets_rejects_overlaps():
+    with pytest.raises(ValueError):
+        build_partition_with_targets(singles(4), [(1, 2), (2, 3)])
