@@ -62,11 +62,22 @@ class FakeHardware:
         })
 
 
+class FakeSettlement:
+    """Settlement double; never exercised by these hardware-focused tests."""
+
+    def submit_transfer(self, request_id, kind, order_id, amount, sim=None):
+        raise AssertionError("settlement must not be used in these tests")
+
+    def get_transfer(self, request_id):
+        raise AssertionError("settlement must not be used in these tests")
+
+
 @pytest.fixture()
 def service():
     fake = FakeHardware()
     with tempfile.TemporaryDirectory() as tmp:
-        svc = LockerService(f"{tmp}/backend.db", fake, sync_interval=10)
+        svc = LockerService(f"{tmp}/backend.db", fake, FakeSettlement(),
+                            sync_interval=10)
         yield svc, fake
 
 

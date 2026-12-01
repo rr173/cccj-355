@@ -84,6 +84,38 @@ RI_STORED = "STORED"         # item stored, ordinary credential issued
 RI_INVALID = "INVALID"       # reservation ended before this item was started
 
 
+# ---- Proxy pickup orders (代取订单) ----
+# At exhibition closing a customer prepays and the service desk retrieves
+# several stored items on their behalf. The fee per item is the compartment
+# size in units times PROXY_FEE_PER_UNIT cents.
+PROXY_FEE_PER_UNIT = 100
+
+# Order lifecycle.
+PO_ACTIVE = "ACTIVE"        # accepted; items may start, payments may top up
+PO_ENDING = "ENDING"        # customer ended it; no new opens, refunds in flight
+PO_SETTLED = "SETTLED"      # terminal; refunded == received - consumed
+
+# Per-item lifecycle.
+PI_QUEUED = "QUEUED"                # in the order, pickup not started
+PI_OPEN_PENDING = "OPEN_PENDING"    # open command issued, outcome undetermined
+PI_OPEN = "OPEN"                    # door confirmed open, awaiting empty confirmation
+PI_TAKEN = "TAKEN"                  # emptied + door closed: fee charged (terminal)
+PI_RELEASED = "RELEASED"            # left the order untaken; normal pickup restored
+PI_IN_FLIGHT = {PI_OPEN_PENDING, PI_OPEN}
+
+# Money transfer kinds and the backend-side view of their states.
+TR_PAYMENT = "PAYMENT"
+TR_REFUND = "REFUND"
+TR_PENDING = "PENDING"        # submitted to settlement (or not even), outcome unknown
+TR_CONFIRMED = "CONFIRMED"    # settlement confirms the funds moved
+TR_FAILED = "FAILED"          # settlement permanently refused
+
+# Settlement-side transfer states (its own durable ledger).
+STL_PENDING = "PENDING"
+STL_EXECUTED = "EXECUTED"
+STL_FAILED = "FAILED"
+
+
 class SimDirective(BaseModel):
     """Test injection carried alongside a normal command. Never used by real hardware."""
 
@@ -207,6 +239,64 @@ class GroupClaimRequest(BaseModel):
     """
 
     request_id: str = Field(min_length=1)
+    sim: Optional[SimDirective] = None
+
+
+# ---- Proxy pickup orders (代取订单) ----
+
+class ProxyOrderRequest(BaseModel):
+    """Customer asks the service desk to fetch several stored items.
+
+    `request_id` makes order creation idempotent: re-sending it returns the
+    original order without collecting the prepayment twice. `prepaid_amount`
+    is integer cents and may be smaller than the total fee; `sim` is applied
+    only to the payment transfer at the settlement service.
+    """
+
+    request_id: str = Field(min_length=1)
+    credentials: list[str] = Field(min_length=1)
+    prepaid_amount: int = Field(ge=0)
+    sim: Optional[SimDirective] = None
+
+
+class ProxyPaymentRequest(BaseModel):
+    """An additional (or replacement) prepayment for an active order."""
+
+    request_id: str = Field(min_length=1)
+    amount: int = Field(gt=0)
+    sim: Optional[SimDirective] = None
+
+
+class ProxyItemStartRequest(BaseModel):
+    """Service desk starts the proxy pickup of one item, idempotent by request_id.
+
+    Re-sending the same request_id returns the recorded item without opening
+    the door again; a genuinely new attempt uses a fresh request_id. `sim` may
+    carry fault injection for the open command.
+    """
+
+    request_id: str = Field(min_length=1)
+    sim: Optional[SimDirective] = None
+
+
+class ProxyEndRequest(BaseModel):
+    """Customer ends the order. `sim` is applied to the refund transfers."""
+
+    sim: Optional[SimDirective] = None
+
+
+class SettlementTransferRequest(BaseModel):
+    """One money movement at the mock settlement service.
+
+    `kind` is "payment" (customer -> operator) or "refund" (operator ->
+    customer). Idempotent by `request_id`; `sim.lose_response` executes the
+    transfer but answers 503, modelling funds moved with the response lost.
+    """
+
+    request_id: str = Field(min_length=1)
+    kind: str
+    order_id: str
+    amount: int = Field(gt=0)
     sim: Optional[SimDirective] = None
 
 

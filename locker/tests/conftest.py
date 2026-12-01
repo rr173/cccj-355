@@ -1,8 +1,9 @@
-"""Pytest fixtures: two real uvicorn HTTP servers in daemon threads.
+"""Pytest fixtures: three real uvicorn HTTP servers in daemon threads.
 
-The cabinet simulator and the management backend each own an isolated SQLite
-file. A 'restart' recreates the ASGI app against the same files, which is
-exactly the durable-recovery scenario the requirements demand.
+The cabinet simulator, the mock settlement service and the management backend
+each own an isolated SQLite file. A 'restart' recreates the ASGI app against
+the same files, which is exactly the durable-recovery scenario the
+requirements demand.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from locker.backend import create_backend_app  # noqa: E402
 from locker.machine import create_machine_app  # noqa: E402
+from locker.settlement import create_settlement_app  # noqa: E402
 
 
 def _free_port() -> int:
@@ -73,27 +75,34 @@ class ServerHandle:
 def stack(tmp_path):
     machine_db = str(tmp_path / "machine.db")
     backend_db = str(tmp_path / "backend.db")
+    settlement_db = str(tmp_path / "settlement.db")
     machine = ServerHandle("machine", create_machine_app, machine_db,
                            start_background_worker=True)
+    settlement = ServerHandle("settlement", create_settlement_app, settlement_db,
+                              start_background_worker=True)
     machine.start()
+    settlement.start()
     backend = ServerHandle("backend", create_backend_app, backend_db,
                            start_background_worker=False,
-                           hardware_base_url=machine.base_url)
+                           hardware_base_url=machine.base_url,
+                           settlement_base_url=settlement.base_url)
     backend.start()
     try:
-        yield machine, backend
+        yield machine, backend, settlement
     finally:
         backend.stop()
         machine.stop()
+        settlement.stop()
 
 
 @pytest.fixture()
 def api(stack):
-    machine, backend = stack
+    machine, backend, settlement = stack
 
     class Api:
         machine_url = machine.base_url
         backend_url = backend.base_url
+        settlement_url = settlement.base_url
 
         @staticmethod
         def init_row(row_id: str = "A", unit_count: int = 6):
@@ -347,7 +356,130 @@ def api(stack):
                 f"{backend.base_url}/group-reservations/{reservation_id}/cancel",
                 timeout=10)
 
+        # ---------------------------------------------------------- proxy pickup orders
+        @staticmethod
+        def proxy_create(request_id: str, credentials: list[str],
+                         prepaid: int, sim=None):
+            payload = {"request_id": request_id, "credentials": credentials,
+                       "prepaid_amount": prepaid}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/proxy-orders",
+                              json=payload, timeout=15)
+
+        @staticmethod
+        def proxy_get(order_id: str):
+            return httpx.get(f"{backend.base_url}/proxy-orders/{order_id}",
+                             timeout=10)
+
+        @staticmethod
+        def proxy_list():
+            return httpx.get(f"{backend.base_url}/proxy-orders", timeout=10)
+
+        @staticmethod
+        def proxy_topup(order_id: str, request_id: str, amount: int, sim=None):
+            payload = {"request_id": request_id, "amount": amount}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(
+                f"{backend.base_url}/proxy-orders/{order_id}/payments",
+                json=payload, timeout=15)
+
+        @staticmethod
+        def proxy_start(order_id: str, deposit_id: str, request_id: str,
+                        sim=None):
+            payload = {"request_id": request_id}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(
+                f"{backend.base_url}/proxy-orders/{order_id}"
+                f"/items/{deposit_id}/start", json=payload, timeout=15)
+
+        @staticmethod
+        def proxy_confirm_empty(order_id: str, deposit_id: str):
+            return httpx.post(
+                f"{backend.base_url}/proxy-orders/{order_id}"
+                f"/items/{deposit_id}/confirm-empty", timeout=10)
+
+        @staticmethod
+        def proxy_end(order_id: str, sim=None):
+            payload = {}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/proxy-orders/{order_id}/end",
+                              json=payload, timeout=15)
+
+        @staticmethod
+        def proxy_item(order: dict, deposit_id: str) -> dict:
+            return next(i for i in order["items"]
+                        if i["deposit_id"] == deposit_id)
+
+        @staticmethod
+        def wait_proxy_item(order_id: str, deposit_id: str, states,
+                            timeout: float = 5.0) -> dict:
+            if isinstance(states, str):
+                states = {states}
+            deadline = time.time() + timeout
+            item = None
+            while time.time() < deadline:
+                Api.sync()
+                order = Api.proxy_get(order_id).json()
+                item = Api.proxy_item(order, deposit_id)
+                if item["state"] in states:
+                    return item
+                time.sleep(0.05)
+            raise AssertionError(f"proxy item stuck in "
+                                 f"{item['state'] if item else None}")
+
+        @staticmethod
+        def wait_order_state(order_id: str, state: str,
+                             timeout: float = 5.0) -> dict:
+            deadline = time.time() + timeout
+            order = None
+            while time.time() < deadline:
+                Api.sync()
+                order = Api.proxy_get(order_id).json()
+                if order["state"] == state:
+                    return order
+                time.sleep(0.05)
+            raise AssertionError(f"order stuck in "
+                                 f"{order['state'] if order else None}")
+
+        @staticmethod
+        def wait_order_money(order_id: str, timeout: float = 5.0, **expected):
+            """Sync until the named money fields of the order match."""
+            deadline = time.time() + timeout
+            order = None
+            while time.time() < deadline:
+                Api.sync()
+                order = Api.proxy_get(order_id).json()
+                if all(order[key] == value for key, value in expected.items()):
+                    return order
+                time.sleep(0.05)
+            raise AssertionError(
+                f"money not reached: want {expected}, got "
+                f"{ {k: order[k] for k in expected} if order else None}")
+
+        # ---------------------------------------------------------- settlement
+        @staticmethod
+        def settlement_account(order_id: str):
+            return httpx.get(
+                f"{settlement.base_url}/accounts/{order_id}", timeout=10).json()
+
+        @staticmethod
+        def settlement_transfers(order_id: str | None = None):
+            params = {} if order_id is None else {"order_id": order_id}
+            return httpx.get(f"{settlement.base_url}/transfers",
+                             params=params, timeout=10).json()
+
+        @staticmethod
+        def settlement_execute(request_id: str):
+            return httpx.post(
+                f"{settlement.base_url}/admin/transfers/{request_id}/execute",
+                timeout=10)
+
     api_obj = Api()
     api_obj.machine_handle = machine
     api_obj.backend_handle = backend
+    api_obj.settlement_handle = settlement
     return api_obj

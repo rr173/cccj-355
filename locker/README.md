@@ -1,14 +1,16 @@
 # 展会寄物柜后端 + 独立柜机模拟器
 
-两个**独立持久化**的 HTTP 服务，各自拥有独立的 SQLite 数据库，仅通过 HTTP 通信：
+三个**独立持久化**的 HTTP 服务，各自拥有独立的 SQLite 数据库，仅通过 HTTP 通信：
 
 | 服务 | 模块 | 默认端口 | 数据库 |
 |------|------|----------|--------|
 | 柜机模拟器（虚拟硬件） | `locker/machine.py` | 8001 | `machine.db` |
 | 管理后端 | `locker/backend.py` | 8000 | `backend.db` |
+| 模拟结算端（收付款） | `locker/settlement.py` | 8002 | `settlement.db` |
 
 只管理虚拟柜，不驱动任何真实硬件。模拟器负责模拟隔板调整、开门/关门、单调递增的硬件
 事件序号，以及延迟执行、响应丢失、指令失败、门未关（报 CLOSED 但物理门仍开着）等故障注入。
+结算端为代取订单提供收付款，转账同样带唯一 ID、幂等重发，可模拟「资金已变动但应答丢失」。
 
 ## 运行
 
@@ -19,11 +21,13 @@ python3 -m pip install --target ./.pydeps -r requirements.txt
 export PYTHONPATH=./.pydeps:.
 ```
 
-启动两个服务（各自独立进程、独立数据库）：
+启动三个服务（各自独立进程、独立数据库）：
 
 ```bash
-python -m locker.run_machine  --db ./data/machine.db  --port 8001
-python -m locker.run_backend  --db ./data/backend.db  --hardware-url http://127.0.0.1:8001 --port 8000
+python -m locker.run_machine    --db ./data/machine.db    --port 8001
+python -m locker.run_settlement --db ./data/settlement.db --port 8002
+python -m locker.run_backend    --db ./data/backend.db \
+  --hardware-url http://127.0.0.1:8001 --settlement-url http://127.0.0.1:8002 --port 8000
 ```
 
 ## 核心模型
@@ -249,6 +253,70 @@ python -m locker.demo_group_reservation \
 超额度的预约被整体拒绝 → 各开始一件（落到互不相同的格口）→（可选真实进程）重启后端 →
 用原 `request_id` 重发领取，返回原存入记录 → 两件各按原流程存入、取得凭证。
 
+## 代取订单（闭场代取）
+
+展会闭场时，顾客提交**原取物凭证列表**和**预付金额（整数分）**，请服务台从多排柜子代取
+若干件已寄存的行李。每件代取费 = 寄物格单元数 × 100 分；预付可以少于所有件的费用，
+费用不够的物品只是暂时不能开始。付款与退款只经过**独立持久化的模拟结算端**
+（`locker/settlement.py`，自己的 SQLite 与端口），后端只保存转账单号并对账。
+
+### 订单与每件的状态
+
+```
+订单:  ACTIVE ──(顾客结束)──> ENDING ──(全部物品了结且退款结清)──> SETTLED
+每件:  QUEUED ──(逐件发起)──> OPEN_PENDING ──(OPENED 事实)──> OPEN
+       OPEN ──(确认取空 且 CLOSED 事实)──> TAKEN        ← 唯一收费点
+       OPEN/OPEN_PENDING ──(未取空关门 / 开门失败)──> QUEUED(订单有效) 或 RELEASED(订单结束中)
+       QUEUED ──(订单结束)──> RELEASED                  ← 立即恢复普通取件
+```
+
+* 受理后同一件**不能加入另一张代取订单**（部分唯一索引兜底），也**不能同时走普通取件**
+  （取件返回 409）。
+* **尚未开始代取的物品仍可随原流程迁移**；迁移期间（凭证被收走/排在迁移中）不能替顾客
+  开柜（返回 409），搬完后到新格代取——逐件发起时按存入记录的**当前位置**开门。
+* 服务台逐件发起、逐件确认取空。**只有确认收到预付款、且余额足以承担这一次代取**才下发
+  开门指令；不同件可同时办理，但余额还要覆盖**所有结果未定的开柜**（在途开门冻结各自费用）。
+* **只有确认取空且关门后才收取该件费用**。开门确认失败、或关门时未确认取空，都不收费；
+  仍在受理的订单可用新的请求号重试。**响应丢失或超时期间，该件按可能被取走处理**：费用
+  保持冻结，订单不能结清，物品不能恢复普通取件，直到柜机回报给出定论。
+
+### 钱的规定（全部由物品/转账事实推导）
+
+| 字段 | 含义 |
+|------|------|
+| `received_amount` | 已收：结算端确认收到的预付款 |
+| `consumed_amount` | 已耗用：确认取走各件的代取费 |
+| `reserved_amount` | 结果未定开柜冻结的费用 |
+| `pending_refund_amount` | 待确认退款：已提交结算端、尚未确认的退款 |
+| `refunded_amount` | 实退：结算端确认退回的总额 |
+| `available_amount` | 还可动用余额（已收 − 已耗 − 冻结 − 在途退款 − 实退） |
+
+* 顾客可随时结束订单：此后不受理新开柜与新付款；已获准的代取继续确认结果。
+* 结束时**先退还已确定用不到的预付款**（在途开柜的冻结部分不退），再随未决代取结果
+  **补退**；结清时 `实退 = 实收 − 实际取走各件的费用`。
+* **结束时付款在途**：之后确认收到的钱同样进入退款，订单只有全部转账落定才 `SETTLED`。
+
+### 幂等与可靠性
+
+* 开单与逐件发起都带 `request_id`：同一请求重发命中原记录（200），不重复付款、不重复
+  开柜；不同请求号对同一件的重复发起返回 409。
+* 结算端转账与柜机指令一样：唯一 ID、幂等重发、`GET /transfers/{id}` 持久化对账；
+  `lose_response` 模拟「资金已变动但应答丢失」，后端经对账恢复。
+* 订单、物品、转账全部持久化；后端重启后在 lifespan 对账未决指令、未决转账与事件水位，
+  在途开柜与在途退款继续推进。
+
+### 演示（验收场景）
+
+```bash
+python -m locker.demo_proxy_pickup \
+  --restart-backend 'your-restart-command'   # 可选：在开门结果未定时真实重启后端
+```
+
+两件物品争用只够一件的余额（150 分对两件各 100 分）→ 获准的一件开门指令被柜机 hold
+（结果未定）→ 顾客结束订单 → 未开始的一件立即退出并恢复普通取件 → 先退确定用不到的
+50 分 →（可选重启后端）→ 柜机放行开门、服务台确认取空、关门 → 收取 100 分 → 订单结清
+（实退 50 = 实收 150 − 实耗 100）→ 被取走件凭证作废（410），退出件用原凭证走普通取件。
+
 ## 主要 HTTP 接口
 
 管理后端（8000）：
@@ -278,6 +346,21 @@ python -m locker.demo_group_reservation \
 | GET  | `/group-reservations/{id}/items/{claim_code}` | 单件查询 |
 | POST | `/group-reservations/{id}/items/{claim_code}/start` | 工作人员凭领取编号开始存入（body 含 `request_id`，幂等） |
 | POST | `/group-reservations/{id}/cancel` | 取消预约（只释放未开始的额度） |
+| POST | `/proxy-orders` | 开代取订单（`request_id`、`credentials`、`prepaid_amount`，幂等） |
+| GET  | `/proxy-orders` / `/proxy-orders/{id}` | 订单查询：每件进度与已收/已耗/冻结/待确认退款/实退 |
+| POST | `/proxy-orders/{id}/payments` | 追加预付（`request_id`、`amount`，幂等） |
+| POST | `/proxy-orders/{id}/items/{deposit_id}/start` | 逐件发起代取（`request_id`，幂等；余额不足/迁移中/订单结束返回 409） |
+| POST | `/proxy-orders/{id}/items/{deposit_id}/confirm-empty` | 服务台确认该件已取空 |
+| POST | `/proxy-orders/{id}/end` | 顾客结束订单（先退确定用不到的，再随未决结果补退） |
+
+模拟结算端（8002）：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/transfers` | 提交收/退款转账（唯一 ID，幂等；`lose_response` 资金已动但应答 503） |
+| GET  | `/transfers/{id}` | 查询转账结果（应答丢失后的对账入口） |
+| GET  | `/accounts/{order_id}` | 该订单的已确认收/退款与台账 |
+| POST | `/admin/transfers/{id}/execute` | 手动放行被 hold 的转账 |
 
 柜机模拟器（8001）：
 
@@ -301,8 +384,8 @@ python -m locker.demo_group_reservation \
 PYTHONPATH=./.pydeps:. python -m pytest tests/ -q
 ```
 
-测试用真实 uvicorn 在守护线程内启动两个 HTTP 服务，各自独立 SQLite；「重启」即用同一数据库
-文件重建 ASGI app，真实复现持久化恢复。61 个测试覆盖：
+测试用真实 uvicorn 在守护线程内启动三个 HTTP 服务，各自独立 SQLite；「重启」即用同一数据库
+文件重建 ASGI app，真实复现持久化恢复。76 个测试覆盖：
 
 * 纯算法：隔板成本、最少调整优先、平手最小起始单元、分区构建；
 * 端到端存取/取件握手、凭证隔离、未取空重开；
@@ -317,4 +400,9 @@ PYTHONPATH=./.pydeps:. python -m pytest tests/ -q
   查询区分未领取/正在存入/已存入/已失效、`request_id` 幂等与同一件不能开始两次、
   确认未放物后可再次领取、到期只释放未开始额度、两个选位重叠的预约 + 后端重启后重发领取、
   散客存入在保额度方案中沿用原选位顺序、未确认隔板调整的格口不计入而原样保留的格口计入、
-  检修迁移「能同时满足则允许/否则拒绝即原样」、以及并发受理与散客存入的可串行化。
+  检修迁移「能同时满足则允许/否则拒绝即原样」、以及并发受理与散客存入的可串行化；
+* **代取订单**（`tests/test_proxy_pickup.py`）：验收场景——两件争用只够一件的余额、获准的一件
+  开门结果未定时结束订单、柜机回报与后端重启验证开柜/退钱/原凭证最终结果；逐件收费只在
+  确认取空且关门后、开门失败与未取空关门不收费可重试、在途件按可能被取走处理直到定论、
+  结束时付款在途之后确认也退回、收付款应答丢失经结算端对账恢复、开单与逐件发起的
+  `request_id` 幂等、未开始件随原流程迁移后到新格代取、以及同单两件同时办理。

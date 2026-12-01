@@ -39,6 +39,16 @@ from .schemas import (
     DOOR_OPEN,
     EV_CLOSED,
     EV_OPENED,
+    PI_IN_FLIGHT,
+    PI_OPEN,
+    PI_OPEN_PENDING,
+    PI_QUEUED,
+    PI_RELEASED,
+    PI_TAKEN,
+    PO_ACTIVE,
+    PO_ENDING,
+    PO_SETTLED,
+    PROXY_FEE_PER_UNIT,
     REQ_EXECUTED,
     REQ_FAILED,
     REQ_OPEN,
@@ -66,7 +76,14 @@ from .schemas import (
     ST_PICKUP_PENDING,
     ST_RESHAPE_PENDING,
     ST_WAIT_OPEN,
+    STL_EXECUTED,
+    STL_PENDING,
     TERMINAL_STATES,
+    TR_CONFIRMED,
+    TR_FAILED,
+    TR_PAYMENT,
+    TR_PENDING,
+    TR_REFUND,
     DepositRequest,
     EmptyRequest,
     GroupClaimRequest,
@@ -74,8 +91,13 @@ from .schemas import (
     MigrationActionRequest,
     MigrateRequest,
     PickupRequest,
+    ProxyEndRequest,
+    ProxyItemStartRequest,
+    ProxyOrderRequest,
+    ProxyPaymentRequest,
     RowInitRequest,
 )
+from .settlement_client import SettlementClient, SettlementError
 
 CMD_DONE = "DONE"
 CMD_FAILED = "FAILED"
@@ -99,9 +121,11 @@ MIG_COMPLETED = "COMPLETED"
 
 
 class LockerService:
-    def __init__(self, db_path: str, hardware: HardwareClient, sync_interval: float = 0.1):
+    def __init__(self, db_path: str, hardware: HardwareClient,
+                 settlement: SettlementClient, sync_interval: float = 0.1):
         self.db_path = db_path
         self.hw = hardware
+        self.settlement = settlement
         self.sync_interval = sync_interval
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -262,6 +286,51 @@ class LockerService:
                     deposit_id TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS proxy_orders (
+                    order_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL,
+                    prepaid_amount INTEGER NOT NULL,
+                    refund_sim TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    ended_at REAL,
+                    settled_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS proxy_items (
+                    order_id TEXT NOT NULL,
+                    deposit_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    credential TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    fee INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    start_request_id TEXT,
+                    command_id TEXT,
+                    emptied INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (order_id, deposit_id)
+                );
+                -- A deposit may belong to at most one live proxy item; only a
+                -- RELEASED item frees it for a later order.
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_proxy_items_live
+                    ON proxy_items(deposit_id) WHERE state<>'RELEASED';
+                CREATE TABLE IF NOT EXISTS proxy_transfers (
+                    request_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    sim TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_proxy_transfers_order
+                    ON proxy_transfers(order_id);
                 """
             )
             # Group reservations are a whole-batch guarantee; a started item
@@ -1291,6 +1360,21 @@ class LockerService:
                         detail=f"source row has unfinished deposits: {unfinished}",
                     )
 
+                # A proxy pickup with an undetermined or open door anchors its
+                # item to this row; only never-started (QUEUED) proxy items may
+                # travel with the batch.
+                proxy_busy = conn.execute(
+                    "SELECT 1 FROM proxy_items i JOIN deposits d "
+                    "ON d.deposit_id=i.deposit_id "
+                    "WHERE d.row_id=? AND i.state IN (?,?) LIMIT 1",
+                    (body.source_row_id, PI_OPEN_PENDING, PI_OPEN),
+                ).fetchone()
+                if proxy_busy:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="a proxy pickup is still in progress on the source row",
+                    )
+
                 # A group reservation counts the source row's promise only
                 # while the row is in service: starting maintenance withdraws
                 # it. Before anything is written, prove the whole operation
@@ -1590,6 +1674,15 @@ class LockerService:
                     "migration_id": item["migration_id"], "item": stage,
                     "migration_state": mig["state"] if mig else None,
                     "detail": "item is being relocated; use the migration endpoints"}
+        proxy = conn.execute(
+            "SELECT * FROM proxy_items WHERE credential=? AND state<>?",
+            (credential, PI_RELEASED),
+        ).fetchone()
+        if proxy:
+            return {"status": "proxy", "deposit_id": proxy["deposit_id"],
+                    "order_id": proxy["order_id"],
+                    "item_state": proxy["state"],
+                    "detail": "item is held by a proxy pickup order"}
         if dep:
             return {"status": "unusable", "deposit_id": dep["deposit_id"],
                     "state": dep["state"],
@@ -2011,6 +2104,13 @@ class LockerService:
                 if dep["state"] != ST_ACTIVE:
                     raise HTTPException(status_code=409,
                                         detail=f"cannot pick up in state {dep['state']}")
+                if self._live_proxy_item(conn, dep["deposit_id"]):
+                    # Accepted into a proxy order: the service desk retrieves
+                    # this item, the customer credential stays parked.
+                    raise HTTPException(
+                        status_code=409,
+                        detail="item is held by a proxy pickup order",
+                    )
                 if self._row_status(conn, dep["row_id"]) != ROW_ACTIVE:
                     raise HTTPException(
                         status_code=409,
@@ -2050,6 +2150,566 @@ class LockerService:
             )
             return self._deposit_view(self._get_deposit(conn, dep["deposit_id"]))
 
+    # ------------------------------------------------------------------ proxy pickup orders (代取订单)
+    def _get_proxy_order(self, conn: sqlite3.Connection, order_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM proxy_orders WHERE order_id=?",
+                           (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"unknown order_id {order_id}")
+        return row
+
+    def _proxy_items(self, conn: sqlite3.Connection,
+                     order_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM proxy_items WHERE order_id=? ORDER BY item_index",
+            (order_id,),
+        ).fetchall()
+
+    def _get_proxy_item(self, conn: sqlite3.Connection, order_id: str,
+                        deposit_id: str) -> sqlite3.Row:
+        item = conn.execute(
+            "SELECT * FROM proxy_items WHERE order_id=? AND deposit_id=?",
+            (order_id, deposit_id),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404,
+                                detail="deposit is not part of this proxy order")
+        return item
+
+    def _live_proxy_item(self, conn: sqlite3.Connection,
+                         deposit_id: str) -> sqlite3.Row | None:
+        """The proxy item currently holding this deposit, if any.
+
+        A RELEASED item no longer holds anything: the deposit is ordinary
+        luggage again and may join a later order.
+        """
+        return conn.execute(
+            "SELECT * FROM proxy_items WHERE deposit_id=? AND state<>?",
+            (deposit_id, PI_RELEASED),
+        ).fetchone()
+
+    def _order_money(self, conn: sqlite3.Connection, order_id: str) -> dict:
+        """Authoritative money view, derived from item and transfer facts.
+
+        received        payments the settlement confirmed (已收)
+        consumed        fees of items confirmed taken (已耗用)
+        reserved        fees frozen by door opens with undetermined outcomes
+        refunded        refunds the settlement confirmed (实退)
+        refund_pending  refunds submitted but not yet confirmed (待确认退款)
+        available       what a new door open may still draw on
+        """
+        consumed = reserved = 0
+        for item in conn.execute(
+                "SELECT state, fee FROM proxy_items WHERE order_id=?", (order_id,)):
+            if item["state"] == PI_TAKEN:
+                consumed += item["fee"]
+            elif item["state"] in PI_IN_FLIGHT:
+                reserved += item["fee"]
+        received = refunded = refund_pending = payment_pending = 0
+        for tr in conn.execute(
+                "SELECT kind, amount, status FROM proxy_transfers WHERE order_id=?",
+                (order_id,)):
+            if tr["status"] == TR_CONFIRMED:
+                if tr["kind"] == TR_PAYMENT:
+                    received += tr["amount"]
+                else:
+                    refunded += tr["amount"]
+            elif tr["status"] == TR_PENDING:
+                if tr["kind"] == TR_PAYMENT:
+                    payment_pending += tr["amount"]
+                else:
+                    refund_pending += tr["amount"]
+        return {
+            "received": received,
+            "consumed": consumed,
+            "reserved": reserved,
+            "refunded": refunded,
+            "refund_pending": refund_pending,
+            "payment_pending": payment_pending,
+            "available": received - consumed - reserved - refund_pending - refunded,
+        }
+
+    def _proxy_item_view(self, conn: sqlite3.Connection, item: sqlite3.Row) -> dict:
+        dep = conn.execute("SELECT * FROM deposits WHERE deposit_id=?",
+                           (item["deposit_id"],)).fetchone()
+        return {
+            "deposit_id": item["deposit_id"],
+            "item_index": item["item_index"],
+            "credential": item["credential"],
+            "size": item["size"],
+            "fee": item["fee"],
+            "state": item["state"],
+            # The deposit's *current* location: after a migration this is the
+            # new compartment the proxy pickup will open.
+            "row_id": dep["row_id"] if dep else None,
+            "units": (list(range(dep["start_unit"], dep["end_unit"] + 1))
+                      if dep else None),
+            "deposit_state": dep["state"] if dep else None,
+            "emptied": bool(item["emptied"]),
+            "start_request_id": item["start_request_id"],
+            "command_id": item["command_id"],
+            "last_error": item["last_error"],
+        }
+
+    def _proxy_order_view(self, conn: sqlite3.Connection, order_id: str) -> dict:
+        order = self._get_proxy_order(conn, order_id)
+        money = self._order_money(conn, order_id)
+        items = [self._proxy_item_view(conn, i)
+                 for i in self._proxy_items(conn, order_id)]
+        transfers = [
+            {"request_id": t["request_id"], "kind": t["kind"],
+             "amount": t["amount"], "status": t["status"], "error": t["error"]}
+            for t in conn.execute(
+                "SELECT * FROM proxy_transfers WHERE order_id=? "
+                "ORDER BY created_at", (order_id,)).fetchall()
+        ]
+        return {
+            "order_id": order["order_id"],
+            "request_id": order["request_id"],
+            "state": order["state"],
+            "prepaid_amount": order["prepaid_amount"],
+            "received_amount": money["received"],
+            "consumed_amount": money["consumed"],
+            "reserved_amount": money["reserved"],
+            "available_amount": money["available"],
+            "payment_pending_amount": money["payment_pending"],
+            "pending_refund_amount": money["refund_pending"],
+            "refunded_amount": money["refunded"],
+            "items": items,
+            "transfers": transfers,
+            "created_at": order["created_at"],
+            "ended_at": order["ended_at"],
+            "settled_at": order["settled_at"],
+        }
+
+    def _proxy_item_payload(self, conn: sqlite3.Connection, order_id: str,
+                            item: sqlite3.Row) -> dict:
+        return {"order_id": order_id,
+                "item": self._proxy_item_view(conn, item),
+                "order": self._proxy_order_view(conn, order_id)}
+
+    def create_proxy_order(self, body: ProxyOrderRequest) -> tuple[int, dict]:
+        """Accept a proxy pickup order, or replay the original record.
+
+        Acceptance collects no door and opens nothing: it validates every
+        credential, parks each item as QUEUED (ordinary pickup is refused for
+        it from now on) and submits the prepayment to the settlement service.
+        The prepayment may be smaller than the total fee; items simply cannot
+        start until the confirmed balance covers their own fee.
+        """
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                replay = conn.execute(
+                    "SELECT * FROM proxy_orders WHERE request_id=?",
+                    (body.request_id,)).fetchone()
+                if replay:
+                    items = self._proxy_items(conn, replay["order_id"])
+                    if (replay["prepaid_amount"] != body.prepaid_amount
+                            or sorted(i["credential"] for i in items)
+                            != sorted(body.credentials)):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="request_id was already used for a different "
+                                   "proxy order")
+                    return 200, self._proxy_order_view(conn, replay["order_id"])
+                if len(set(body.credentials)) != len(body.credentials):
+                    raise HTTPException(status_code=409,
+                                        detail="credentials must be unique")
+                deposits = []
+                for credential in body.credentials:
+                    dep = conn.execute(
+                        "SELECT * FROM deposits WHERE credential=?",
+                        (credential,)).fetchone()
+                    if not dep:
+                        raise HTTPException(status_code=404,
+                                            detail="invalid credential")
+                    if dep["state"] != ST_ACTIVE:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"deposit {dep['deposit_id']} is not stored "
+                                   f"(state {dep['state']})")
+                    if self._live_proxy_item(conn, dep["deposit_id"]):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"deposit {dep['deposit_id']} already belongs "
+                                   f"to a proxy order")
+                    deposits.append(dep)
+                now = time.time()
+                order_id = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO proxy_orders(order_id, request_id, state, "
+                    "prepaid_amount, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                    (order_id, body.request_id, PO_ACTIVE, body.prepaid_amount,
+                     now, now),
+                )
+                for index, dep in enumerate(deposits):
+                    conn.execute(
+                        "INSERT INTO proxy_items(order_id, deposit_id, item_index, "
+                        "credential, size, fee, state, created_at, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        (order_id, dep["deposit_id"], index, dep["credential"],
+                         dep["size"], dep["size"] * PROXY_FEE_PER_UNIT,
+                         PI_QUEUED, now, now),
+                    )
+                payment_id = None
+                if body.prepaid_amount > 0:
+                    payment_id = f"{order_id}:payment:1"
+                    self._create_transfer(conn, order_id, payment_id, TR_PAYMENT,
+                                          body.prepaid_amount, sim)
+            # Settlement call outside the write transaction.
+            if payment_id:
+                self._safe_submit_transfer(payment_id)
+                self._reconcile_one_transfer(payment_id)
+            with self._connect() as conn:
+                return 201, self._proxy_order_view(conn, order_id)
+
+    def add_proxy_payment(self, order_id: str,
+                          body: ProxyPaymentRequest) -> tuple[int, dict]:
+        """Top up an active order (or retry after a failed payment)."""
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                order = self._get_proxy_order(conn, order_id)
+                replay = conn.execute(
+                    "SELECT * FROM proxy_transfers WHERE request_id=?",
+                    (body.request_id,)).fetchone()
+                if replay:
+                    if (replay["order_id"] != order_id
+                            or replay["kind"] != TR_PAYMENT
+                            or replay["amount"] != body.amount):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="request_id was already used for a different "
+                                   "transfer")
+                    return 200, self._proxy_order_view(conn, order_id)
+                if order["state"] != PO_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"order is {order['state']}; no new payments")
+                self._create_transfer(conn, order_id, body.request_id,
+                                      TR_PAYMENT, body.amount, sim)
+            self._safe_submit_transfer(body.request_id)
+            self._reconcile_one_transfer(body.request_id)
+            with self._connect() as conn:
+                return 201, self._proxy_order_view(conn, order_id)
+
+    def list_proxy_orders(self) -> list[dict]:
+        with self.lock, self._connect() as conn:
+            return [self._proxy_order_view(conn, r["order_id"]) for r in
+                    conn.execute("SELECT order_id FROM proxy_orders "
+                                 "ORDER BY created_at").fetchall()]
+
+    def proxy_order_detail(self, order_id: str) -> dict:
+        with self.lock, self._connect() as conn:
+            return self._proxy_order_view(conn, order_id)
+
+    def start_proxy_item(self, order_id: str, deposit_id: str,
+                         body: ProxyItemStartRequest) -> dict:
+        """Issue the open command for one item, idempotent by request_id.
+
+        Preconditions: the order is still ACTIVE, the item was never started
+        with a different request id, the deposit is retrievable right now
+        (not mid-migration, row in service), and the confirmed balance covers
+        this fee on top of every other undetermined door open.
+        """
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                order = self._get_proxy_order(conn, order_id)
+                item = self._get_proxy_item(conn, order_id, deposit_id)
+                if item["start_request_id"] == body.request_id:
+                    # The very same request: report the recorded outcome,
+                    # never open the door twice.
+                    return self._proxy_item_payload(conn, order_id, item)
+                if item["state"] != PI_QUEUED:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"item already started (state {item['state']})")
+                if order["state"] != PO_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"order is {order['state']}; no new door opens")
+                dep = self._get_deposit(conn, deposit_id)
+                if dep["state"] != ST_ACTIVE or dep["credential"] is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="item is not currently retrievable")
+                if self._row_status(conn, dep["row_id"]) != ROW_ACTIVE:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"row {dep['row_id']} is out of service; the item "
+                               f"may be relocating")
+                money = self._order_money(conn, order_id)
+                if money["available"] < item["fee"]:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="confirmed balance cannot cover this pickup "
+                               "alongside the other undetermined door opens")
+                units = list(range(dep["start_unit"], dep["end_unit"] + 1))
+                command_id = self._create_command(
+                    conn, deposit_id, REQ_OPEN, dep["row_id"], units, sim)
+                conn.execute(
+                    "UPDATE proxy_items SET state=?, start_request_id=?, "
+                    "command_id=?, emptied=0, last_error=NULL, updated_at=? "
+                    "WHERE order_id=? AND deposit_id=?",
+                    (PI_OPEN_PENDING, body.request_id, command_id, time.time(),
+                     order_id, deposit_id),
+                )
+            self._safe_transmit(command_id)
+            self.sync_once()
+            with self._connect() as conn:
+                return self._proxy_item_payload(
+                    conn, order_id, self._get_proxy_item(conn, order_id, deposit_id))
+
+    def confirm_proxy_empty(self, order_id: str, deposit_id: str) -> dict:
+        """Service desk confirms the item was taken out of the open door.
+
+        Allowed while the order is ACTIVE and after it started ENDING: an
+        approved pickup always finishes its handshake. The fee is charged
+        only when the door-close fact arrives after this confirmation.
+        """
+        with self.lock, self._connect() as conn:
+            self._get_proxy_order(conn, order_id)
+            item = self._get_proxy_item(conn, order_id, deposit_id)
+            if item["state"] != PI_OPEN:
+                raise HTTPException(
+                    status_code=409,
+                    detail="can only confirm empty while the proxy door is open")
+            if not item["emptied"]:
+                conn.execute(
+                    "UPDATE proxy_items SET emptied=1, updated_at=? "
+                    "WHERE order_id=? AND deposit_id=?",
+                    (time.time(), order_id, deposit_id),
+                )
+            return self._proxy_item_payload(
+                conn, order_id, self._get_proxy_item(conn, order_id, deposit_id))
+
+    def end_proxy_order(self, order_id: str,
+                        body: ProxyEndRequest | None = None) -> dict:
+        """Customer ends the order. Idempotent; safe to repeat.
+
+        Items never started leave the order at once (ordinary pickup works
+        again); items mid-pickup keep their approved handshake until the door
+        facts prove whether they were taken. The provably unneeded prepayment
+        is refunded first; more follows as the undetermined pickups resolve.
+        """
+        sim = body.sim.model_dump() if body and body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                order = self._get_proxy_order(conn, order_id)
+                if order["state"] == PO_ACTIVE:
+                    now = time.time()
+                    conn.execute(
+                        "UPDATE proxy_orders SET state=?, refund_sim=?, ended_at=?, "
+                        "updated_at=? WHERE order_id=?",
+                        (PO_ENDING,
+                         json.dumps(sim) if sim is not None else None,
+                         now, now, order_id),
+                    )
+                    conn.execute(
+                        "UPDATE proxy_items SET state=?, updated_at=? "
+                        "WHERE order_id=? AND state=?",
+                        (PI_RELEASED, now, order_id, PI_QUEUED),
+                    )
+                new_refunds = self._proxy_order_progress(conn, order_id)
+            for request_id in new_refunds:
+                self._safe_submit_transfer(request_id)
+                self._reconcile_one_transfer(request_id)
+            with self._connect() as conn:
+                return self._proxy_order_view(conn, order_id)
+
+    def _proxy_order_progress(self, conn: sqlite3.Connection,
+                              order_id: str) -> list[str]:
+        """Advance an ENDING order's money: issue due refunds, settle when done.
+
+        Returns the request IDs of newly created refund transfers; callers
+        submit them after the current transaction commits. Settlement is
+        reached only when every item is resolved, no transfer is in flight,
+        and the confirmed refunds exactly equal received minus consumed.
+        """
+        order = self._get_proxy_order(conn, order_id)
+        if order["state"] != PO_ENDING:
+            return []
+        money = self._order_money(conn, order_id)
+        new_ids: list[str] = []
+        if money["available"] > 0 and money["refund_pending"] == 0:
+            seq = conn.execute(
+                "SELECT COUNT(*) c FROM proxy_transfers WHERE order_id=? AND kind=?",
+                (order_id, TR_REFUND)).fetchone()["c"] + 1
+            request_id = f"{order_id}:refund:{seq}"
+            self._create_transfer(conn, order_id, request_id, TR_REFUND,
+                                  money["available"],
+                                  self._loads(order["refund_sim"]))
+            new_ids.append(request_id)
+            money = self._order_money(conn, order_id)
+        busy = conn.execute(
+            "SELECT 1 FROM proxy_items WHERE order_id=? AND state IN (?,?,?)",
+            (order_id, PI_QUEUED, PI_OPEN_PENDING, PI_OPEN)).fetchone()
+        pending = conn.execute(
+            "SELECT 1 FROM proxy_transfers WHERE order_id=? AND status=?",
+            (order_id, TR_PENDING)).fetchone()
+        if (not busy and not pending
+                and money["refunded"] == money["received"] - money["consumed"]):
+            now = time.time()
+            conn.execute(
+                "UPDATE proxy_orders SET state=?, settled_at=?, updated_at=? "
+                "WHERE order_id=?",
+                (PO_SETTLED, now, now, order_id),
+            )
+        return new_ids
+
+    # ------------------------------------------------------------------ proxy transfers
+    def _create_transfer(self, conn: sqlite3.Connection, order_id: str,
+                         request_id: str, kind: str, amount: int,
+                         sim: dict | None) -> None:
+        conn.execute(
+            "INSERT INTO proxy_transfers(request_id, order_id, kind, amount, "
+            "status, sim, attempts, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,0,?,?)",
+            (request_id, order_id, kind, amount, TR_PENDING,
+             json.dumps(sim) if sim is not None else None,
+             time.time(), time.time()),
+        )
+
+    def _safe_submit_transfer(self, request_id: str) -> None:
+        """Submit a durable transfer to the settlement; failures stay retryable."""
+        with self._connect() as conn:
+            tr = conn.execute("SELECT * FROM proxy_transfers WHERE request_id=?",
+                              (request_id,)).fetchone()
+        if not tr or tr["status"] != TR_PENDING:
+            return
+        try:
+            self.settlement.submit_transfer(request_id, tr["kind"],
+                                            tr["order_id"], tr["amount"],
+                                            self._loads(tr["sim"]))
+        except SettlementError as exc:
+            # Stays PENDING; the sync loop resubmits the idempotent request.
+            with self._connect() as conn:
+                self._anomaly(conn, "TRANSFER_TRANSMIT",
+                              f"transfer {request_id} submit failed: {exc}", None)
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE proxy_transfers SET attempts=attempts+1, updated_at=? "
+                "WHERE request_id=?", (time.time(), request_id))
+
+    def _reconcile_transfers(self) -> None:
+        with self._connect() as conn:
+            pending = [r["request_id"] for r in conn.execute(
+                "SELECT request_id FROM proxy_transfers WHERE status=? "
+                "ORDER BY created_at", (TR_PENDING,)).fetchall()]
+        for request_id in pending:
+            self._reconcile_one_transfer(request_id)
+
+    def _reconcile_one_transfer(self, request_id: str) -> None:
+        with self._connect() as conn:
+            tr = conn.execute("SELECT * FROM proxy_transfers WHERE request_id=?",
+                              (request_id,)).fetchone()
+        if not tr or tr["status"] != TR_PENDING:
+            return
+        try:
+            result = self.settlement.get_transfer(request_id)
+        except SettlementError:
+            # Unknown to the settlement (never submitted, or the submit answer
+            # was lost before persisting there) or transport down: (re)submit
+            # the very same durable transfer ID.
+            self._safe_submit_transfer(request_id)
+            return
+        if result["status"] == STL_PENDING:
+            # In flight is not a result: the money is treated as not moved yet.
+            return
+        with self._connect() as conn:
+            tr = conn.execute("SELECT * FROM proxy_transfers WHERE request_id=?",
+                              (request_id,)).fetchone()
+            if not tr or tr["status"] != TR_PENDING:
+                return
+            if result["status"] == STL_EXECUTED:
+                new_status, error = TR_CONFIRMED, None
+            else:
+                new_status, error = TR_FAILED, result.get("error")
+            conn.execute(
+                "UPDATE proxy_transfers SET status=?, error=?, updated_at=? "
+                "WHERE request_id=?",
+                (new_status, error, time.time(), request_id),
+            )
+            if new_status == TR_FAILED:
+                self._anomaly(conn, "TRANSFER_FAILED",
+                              f"{tr['kind']} transfer {request_id} failed: {error}",
+                              None)
+            new_refunds = self._proxy_order_progress(conn, tr["order_id"])
+        for rid in new_refunds:
+            self._safe_submit_transfer(rid)
+            self._reconcile_one_transfer(rid)
+
+    def _proxy_sweep(self) -> None:
+        """Periodic money housekeeping for ENDING orders (refunds, settlement)."""
+        with self._connect() as conn:
+            order_ids = [r["order_id"] for r in conn.execute(
+                "SELECT order_id FROM proxy_orders WHERE state=?",
+                (PO_ENDING,)).fetchall()]
+        new_refunds: list[str] = []
+        for order_id in order_ids:
+            with self._connect() as conn:
+                new_refunds.extend(self._proxy_order_progress(conn, order_id))
+        for request_id in new_refunds:
+            self._safe_submit_transfer(request_id)
+            self._reconcile_one_transfer(request_id)
+
+    # ------------------------------------------------------------------ proxy door facts
+    def _proxy_item_for_event(self, conn: sqlite3.Connection,
+                              deposit_id: str | None) -> sqlite3.Row | None:
+        """The proxy item awaiting door facts for this deposit, if any."""
+        if deposit_id is None:
+            return None
+        return conn.execute(
+            "SELECT * FROM proxy_items WHERE deposit_id=? AND state IN (?,?)",
+            (deposit_id, PI_OPEN_PENDING, PI_OPEN),
+        ).fetchone()
+
+    def _apply_proxy_opened(self, conn: sqlite3.Connection, item: sqlite3.Row,
+                            event: dict) -> str:
+        if item["state"] == PI_OPEN_PENDING:
+            conn.execute(
+                "UPDATE proxy_items SET state=?, updated_at=? "
+                "WHERE order_id=? AND deposit_id=?",
+                (PI_OPEN, time.time(), item["order_id"], item["deposit_id"]),
+            )
+            return "applied: proxy pickup door opened"
+        return "applied: proxy door already open"
+
+    def _apply_proxy_closed(self, conn: sqlite3.Connection, item: sqlite3.Row,
+                            event: dict) -> str:
+        order = self._get_proxy_order(conn, item["order_id"])
+        if item["state"] == PI_OPEN:
+            if item["emptied"]:
+                # The only charging point: confirmed empty AND door closed.
+                conn.execute(
+                    "UPDATE proxy_items SET state=?, updated_at=? "
+                    "WHERE order_id=? AND deposit_id=?",
+                    (PI_TAKEN, time.time(), item["order_id"], item["deposit_id"]),
+                )
+                conn.execute(
+                    "UPDATE deposits SET state=?, updated_at=? WHERE deposit_id=?",
+                    (ST_COMPLETED, time.time(), item["deposit_id"]),
+                )
+                self._release_deposit(conn, item["deposit_id"])
+                return "applied: proxy item taken, fee charged"
+            # Closed before the empty confirmation: never charged. An active
+            # order may retry; an ending order hands the item back to the
+            # ordinary pickup flow.
+            new_state = PI_QUEUED if order["state"] == PO_ACTIVE else PI_RELEASED
+            conn.execute(
+                "UPDATE proxy_items SET state=?, command_id=NULL, updated_at=? "
+                "WHERE order_id=? AND deposit_id=?",
+                (new_state, time.time(), item["order_id"], item["deposit_id"]),
+            )
+            return "applied: proxy door closed before empty confirmation; not charged"
+        # OPEN_PENDING: the open command is still unresolved; a close fact
+        # cannot settle it. Until the command result arrives the item is
+        # treated as possibly taken.
+        return "applied: proxy open still unresolved; no advance"
+
     # ------------------------------------------------------------------ event stream
     def sync_once(self) -> None:
         """Reconcile pending commands, then drain hardware events.
@@ -2060,7 +2720,9 @@ class LockerService:
         """
         with self.lock:
             self._reconcile_commands()
+            self._reconcile_transfers()
             self._pull_and_apply_events()
+            self._proxy_sweep()
             try:
                 self.retry_finalize_pending()
             except Exception:  # pragma: no cover - never break the sync loop
@@ -2214,6 +2876,9 @@ class LockerService:
         item = self._migration_item_for_event(conn, event, deposit_id)
         if item is not None:
             return self._apply_migration_opened(conn, item, event)
+        proxy = self._proxy_item_for_event(conn, deposit_id)
+        if proxy is not None:
+            return self._apply_proxy_opened(conn, proxy, event)
         if deposit_id is None:
             self._anomaly(conn, "DOOR_OPEN_EMPTY",
                           f"OPENED event {event['seq']} for empty compartment "
@@ -2258,6 +2923,9 @@ class LockerService:
         item = self._migration_item_for_event(conn, event, deposit_id)
         if item is not None:
             return self._apply_migration_closed(conn, item, event)
+        proxy = self._proxy_item_for_event(conn, deposit_id)
+        if proxy is not None:
+            return self._apply_proxy_closed(conn, proxy, event)
         if deposit_id is None:
             self._anomaly(conn, "DOOR_CLOSE_EMPTY",
                           f"CLOSED event {event['seq']} for empty compartment "
@@ -2592,7 +3260,10 @@ class LockerService:
                     "UPDATE commands SET status=?, error=?, updated_at=? WHERE command_id=?",
                     (CMD_FAILED, result.get("error"), time.time(), command_id),
                 )
-                self._handle_hardware_failure(conn, cmd)
+                refreshed = conn.execute(
+                    "SELECT * FROM commands WHERE command_id=?",
+                    (command_id,)).fetchone()
+                self._handle_hardware_failure(conn, refreshed)
                 return
             # EXECUTED. A late result for a group that has since been reshaped away
             # must not touch the new occupant.
@@ -2667,6 +3338,25 @@ class LockerService:
         if in_migration:
             self._handle_migration_failure(conn, cmd)
             return
+        proxy = conn.execute(
+            "SELECT * FROM proxy_items WHERE command_id=? AND state=?",
+            (cmd["command_id"], PI_OPEN_PENDING),
+        ).fetchone()
+        if proxy is not None:
+            # A failed proxy open never charges. An active order may retry the
+            # item; an ending order lets it go back to ordinary pickup.
+            order = self._get_proxy_order(conn, proxy["order_id"])
+            new_state = PI_QUEUED if order["state"] == PO_ACTIVE else PI_RELEASED
+            conn.execute(
+                "UPDATE proxy_items SET state=?, command_id=NULL, last_error=?, "
+                "updated_at=? WHERE order_id=? AND deposit_id=?",
+                (new_state, cmd["error"], time.time(),
+                 proxy["order_id"], proxy["deposit_id"]),
+            )
+            self._anomaly(conn, "PROXY_OPEN_FAILED",
+                          f"proxy open {cmd['command_id']} failed: {cmd['error']}; "
+                          f"no fee charged", proxy["deposit_id"])
+            return
         if cmd["kind"] == REQ_RESHAPE:
             dep = self._get_deposit(conn, deposit_id)
             snapshot = self._loads(dep["reshape_snapshot"]) or []
@@ -2716,10 +3406,12 @@ class LockerService:
 
 
 def create_backend_app(db_path: str, hardware_base_url: str,
+                       settlement_base_url: str = "http://127.0.0.1:8002",
                        start_background_worker: bool = True,
                        sync_interval: float = 0.1) -> FastAPI:
     hw = HardwareClient(hardware_base_url)
-    service = LockerService(db_path, hw, sync_interval=sync_interval)
+    settlement = SettlementClient(settlement_base_url)
+    service = LockerService(db_path, hw, settlement, sync_interval=sync_interval)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -2737,6 +3429,7 @@ def create_backend_app(db_path: str, hardware_base_url: str,
         yield
         service.stop_worker()
         hw.close()
+        settlement.close()
 
     app = FastAPI(title="Locker Management Backend", lifespan=lifespan)
     app.state.service = service
@@ -2854,6 +3547,37 @@ def create_backend_app(db_path: str, hardware_base_url: str,
     @app.post("/group-reservations/{reservation_id}/cancel")
     def cancel_group_reservation(reservation_id: str):
         return service.cancel_group_reservation(reservation_id)
+
+    # ------------------------------------------------------------ proxy pickup orders API
+    @app.post("/proxy-orders", status_code=201)
+    def create_proxy_order(body: ProxyOrderRequest):
+        status, view = service.create_proxy_order(body)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.get("/proxy-orders")
+    def list_proxy_orders():
+        return service.list_proxy_orders()
+
+    @app.get("/proxy-orders/{order_id}")
+    def proxy_order_detail(order_id: str):
+        return service.proxy_order_detail(order_id)
+
+    @app.post("/proxy-orders/{order_id}/payments", status_code=201)
+    def add_proxy_payment(order_id: str, body: ProxyPaymentRequest):
+        status, view = service.add_proxy_payment(order_id, body)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.post("/proxy-orders/{order_id}/items/{deposit_id}/start")
+    def start_proxy_item(order_id: str, deposit_id: str, body: ProxyItemStartRequest):
+        return service.start_proxy_item(order_id, deposit_id, body)
+
+    @app.post("/proxy-orders/{order_id}/items/{deposit_id}/confirm-empty")
+    def confirm_proxy_empty(order_id: str, deposit_id: str):
+        return service.confirm_proxy_empty(order_id, deposit_id)
+
+    @app.post("/proxy-orders/{order_id}/end")
+    def end_proxy_order(order_id: str, body: ProxyEndRequest | None = None):
+        return service.end_proxy_order(order_id, body)
 
     @app.post("/admin/sync")
     def force_sync():
