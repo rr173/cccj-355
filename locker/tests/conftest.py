@@ -307,6 +307,46 @@ def api(stack):
             Api.full_pickup(temp["credential"])
             return temp["units"]
 
+        # ---------------------------------------------------------- group reservations
+        @staticmethod
+        def group_reservation(rows: list[str], items: list[tuple[str, int]],
+                              deadline: float = 600.0, sim=None):
+            payload = {"row_ids": rows,
+                       "items": [{"item_ref": ref, "size": size}
+                                 for ref, size in items],
+                       "deadline_seconds": deadline}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(f"{backend.base_url}/group-reservations",
+                              json=payload, timeout=15)
+
+        @staticmethod
+        def group_get(reservation_id: str):
+            return httpx.get(
+                f"{backend.base_url}/group-reservations/{reservation_id}", timeout=10)
+
+        @staticmethod
+        def group_item(reservation_id: str, claim_code: str):
+            return httpx.get(
+                f"{backend.base_url}/group-reservations/{reservation_id}"
+                f"/items/{claim_code}", timeout=10)
+
+        @staticmethod
+        def group_start(reservation_id: str, claim_code: str,
+                        request_id: str, sim=None):
+            payload = {"request_id": request_id}
+            if sim is not None:
+                payload["sim"] = sim
+            return httpx.post(
+                f"{backend.base_url}/group-reservations/{reservation_id}"
+                f"/items/{claim_code}/start", json=payload, timeout=15)
+
+        @staticmethod
+        def group_cancel(reservation_id: str):
+            return httpx.post(
+                f"{backend.base_url}/group-reservations/{reservation_id}/cancel",
+                timeout=10)
+
     api_obj = Api()
     api_obj.machine_handle = machine
     api_obj.backend_handle = backend

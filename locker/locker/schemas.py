@@ -66,6 +66,23 @@ MI_DONE = "DONE"                                      # item stored at target
 
 MIGRATION_SIDES = ("source", "target")
 
+# ---- Group reservation lifecycle (exhibition organiser quota) ----
+# A reservation guarantees, for a group of items, exact-size spaces in named
+# rows; only the spaces it actually consumed are frozen. Until an item is
+# started it consumes nothing (it can be re-offered a different same-size
+# compartment when it is handed in), so the guarantee is a whole-batch
+# placement feasibility, never a per-item pinned compartment.
+RSV_ACTIVE = "ACTIVE"        # accepted; some items not yet started
+RSV_EXPIRED = "EXPIRED"      # past the claim deadline; unstarted quota released
+RSV_CANCELLED = "CANCELLED"  # organiser cancelled; unstarted quota released
+RSV_ENDED = {RSV_EXPIRED, RSV_CANCELLED}
+
+# Per-item claim state, exposed to staff / organiser queries.
+RI_UNCLAIMED = "UNCLAIMED"    # not started; no space consumed
+RI_STARTED = "STARTING"      # intake handshake in progress (space held for this item)
+RI_STORED = "STORED"         # item stored, ordinary credential issued
+RI_INVALID = "INVALID"       # reservation ended before this item was started
+
 
 class SimDirective(BaseModel):
     """Test injection carried alongside a normal command. Never used by real hardware."""
@@ -155,6 +172,41 @@ class MigrateRequest(BaseModel):
 class MigrationActionRequest(BaseModel):
     """One staff step. `sim` may carry the usual fault injection for this open."""
 
+    sim: Optional[SimDirective] = None
+
+
+# ---- Group reservation intake / staff claim ----
+
+class GroupItemRequest(BaseModel):
+    """One piece of group luggage. `item_ref` is the organiser's own identifier."""
+
+    item_ref: str = Field(min_length=1)
+    size: int = Field(gt=0)
+
+
+class GroupReservationRequest(BaseModel):
+    """Organiser asks for guaranteed space for every item, in named rows.
+
+    `deadline_seconds` is relative to acceptance. `sim` is applied only to the
+    staff-started intake of each item (never to acceptance itself, which issues
+    no hardware command).
+    """
+
+    row_ids: list[str] = Field(min_length=1)
+    items: list[GroupItemRequest] = Field(min_length=1)
+    deadline_seconds: float = Field(gt=0)
+    sim: Optional[SimDirective] = None
+
+
+class GroupClaimRequest(BaseModel):
+    """Staff start storing one specific item, idempotent by `request_id`.
+
+    Re-sending the same request_id returns the original deposit record; a
+    different request_id for an item whose intake is still live is refused.
+    `sim` may carry fault injection for this open.
+    """
+
+    request_id: str = Field(min_length=1)
     sim: Optional[SimDirective] = None
 
 

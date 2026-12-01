@@ -58,20 +58,22 @@ def reshape_cost(current: list[Compartment], start: int, end: int) -> int:
     return partition_wall_diff(current, target_partition)
 
 
-def choose_compartment(compartments: list[Compartment], size: int) -> tuple[int, int, int] | None:
-    """Pick the best target compartment of exactly `size` units.
+def enumerate_compartment_candidates(compartments: list[Compartment],
+                                     size: int) -> list[tuple[int, int, int]]:
+    """All feasible target compartments, in the planner's original selection order.
 
-    Eligible targets start on a current compartment boundary and lie inside a
-    maximal run of empty, reshapeable compartments. Among feasible targets,
-    minimize changed walls; ties go to the smallest start unit.
-    Returns (start, end, cost) or None when nothing fits.
+    The ordering is exactly the one `choose_compartment` has always used: the
+    fewest changed walls first, then the smallest start unit. Group-reservation
+    support needs every candidate (not just the winner) so a constraint-aware
+    caller can keep the original preference order among plans that still leave
+    all committed group quota placeable.
     """
     if not compartments:
-        return None
+        return []
     ordered = sorted(compartments, key=lambda c: c.start)
     unit_count = ordered[-1].end
     if size > unit_count or size <= 0:
-        return None
+        return []
 
     # Maximal runs of adjacent reshapeable empty compartments.
     runs: list[tuple[int, int]] = []
@@ -96,7 +98,7 @@ def choose_compartment(compartments: list[Compartment], size: int) -> tuple[int,
     # leftover stays expressible as whole current compartments (singletons).
     boundary_starts = {c.start for c in ordered}
 
-    best: tuple[int, int, int] | None = None
+    candidates: list[tuple[int, int, int]] = []
     for run_start, run_end in runs:
         if run_end - run_start + 1 < size:
             continue
@@ -105,10 +107,21 @@ def choose_compartment(compartments: list[Compartment], size: int) -> tuple[int,
                 continue
             end = start + size - 1
             cost = reshape_cost(ordered, start, end)
-            candidate = (cost, start, end)
-            if best is None or candidate < (best[2], best[0], best[1]):
-                best = (start, end, cost)
-    return best
+            candidates.append((start, end, cost))
+    candidates.sort(key=lambda item: (item[2], item[0], item[1]))
+    return candidates
+
+
+def choose_compartment(compartments: list[Compartment], size: int) -> tuple[int, int, int] | None:
+    """Pick the best target compartment of exactly `size` units.
+
+    Eligible targets start on a current compartment boundary and lie inside a
+    maximal run of empty, reshapeable compartments. Among feasible targets,
+    minimize changed walls; ties go to the smallest start unit.
+    Returns (start, end, cost) or None when nothing fits.
+    """
+    candidates = enumerate_compartment_candidates(compartments, size)
+    return candidates[0] if candidates else None
 
 
 def exact_compartment_exists(compartments: list[Compartment],
@@ -130,6 +143,23 @@ def build_target_partition(current: list[Compartment], start: int, end: int) -> 
     walls actually needed to free the target are touched (minimal adjustment).
     """
     return build_partition_with_targets(current, [(start, end)])[0]
+
+
+def affected_units(current: list[Compartment],
+                   target_partition: list[list[int]]) -> set[int]:
+    """Units whose compartment shape differs between the current and target layout.
+
+    A reshape is only confirmed once the hardware reports the command executed;
+    until then the compartments covering these units must not be relied upon
+    (they may still be split/merged differently if the command fails). Units
+    belonging to untouched compartments keep their shape and stay usable.
+    """
+    old_ranges = {(c.start, c.end) for c in current}
+    new_ranges = {(part[0], part[-1]) for part in target_partition}
+    units: set[int] = set()
+    for start, end in old_ranges.symmetric_difference(new_ranges):
+        units.update(range(start, end + 1))
+    return units
 
 
 def choose_exact_compartment(compartments: list[Compartment],

@@ -27,9 +27,11 @@ from fastapi.responses import JSONResponse
 from .hardware import HardwareClient, HardwareError
 from .planning import (
     Compartment,
+    affected_units,
     build_target_partition,
     choose_compartment,
     choose_exact_compartment,
+    enumerate_compartment_candidates,
     exact_compartment_exists,
 )
 from .schemas import (
@@ -42,9 +44,17 @@ from .schemas import (
     REQ_OPEN,
     REQ_PENDING,
     REQ_RESHAPE,
+    RI_INVALID,
+    RI_STARTED,
+    RI_STORED,
+    RI_UNCLAIMED,
     ROW_ACTIVE,
     ROW_MAINTENANCE,
     ROW_MIGRATING,
+    RSV_ACTIVE,
+    RSV_CANCELLED,
+    RSV_ENDED,
+    RSV_EXPIRED,
     ST_ACTIVE,
     ST_CANCELLED,
     ST_CANCEL_PENDING,
@@ -59,6 +69,8 @@ from .schemas import (
     TERMINAL_STATES,
     DepositRequest,
     EmptyRequest,
+    GroupClaimRequest,
+    GroupReservationRequest,
     MigrationActionRequest,
     MigrateRequest,
     PickupRequest,
@@ -220,8 +232,42 @@ class LockerService:
                 );
                 CREATE INDEX IF NOT EXISTS idx_migration_items_batch
                     ON migration_items(migration_id, item_index);
+                CREATE TABLE IF NOT EXISTS group_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    row_ids TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    deadline_at REAL NOT NULL,
+                    sim TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    ended_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS group_reservation_items (
+                    reservation_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    item_ref TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    claim_code TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL,
+                    deposit_id TEXT,
+                    claim_request_id TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (reservation_id, item_index)
+                );
+                CREATE TABLE IF NOT EXISTS group_claims (
+                    request_id TEXT PRIMARY KEY,
+                    reservation_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    deposit_id TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
+            # Group reservations are a whole-batch guarantee; a started item
+            # links to its ordinary deposit handshake through these columns.
+            self._ensure_column(conn, "deposits", "reservation_id", "TEXT")
+            self._ensure_column(conn, "deposits", "reservation_item_index", "INTEGER")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str,
@@ -307,9 +353,38 @@ class LockerService:
             blocked.update(self._loads(cmd["units"]))
         return blocked
 
+    def _unconfirmed_reshape_units(self, conn: sqlite3.Connection, row_id: str) -> set[int]:
+        """Units whose compartment shape comes from a reshape not yet confirmed.
+
+        The backend writes the target layout optimistically when it issues a
+        reshape, so until the hardware reports the command EXECUTED those
+        changed compartments are not trustworthy: a failed reshape would roll
+        the layout back. Only compartments left exactly as they were are
+        countable for commitment checks. (Unchanged neighbouring compartments
+        remain usable and are deliberately not included.)
+        """
+        units: set[int] = set()
+        for cmd in conn.execute(
+            "SELECT * FROM commands WHERE status=? AND kind=? AND row_id=?",
+            (REQ_PENDING, REQ_RESHAPE, row_id),
+        ):
+            snapshot = conn.execute(
+                "SELECT reshape_snapshot FROM deposits WHERE deposit_id=?",
+                (cmd["deposit_id"],),
+            ).fetchone()
+            partition = self._loads(cmd["partition"])
+            if snapshot and snapshot["reshape_snapshot"] and partition:
+                old = [Compartment(r[0], r[1], True, True)
+                       for r in self._loads(snapshot["reshape_snapshot"])]
+                units |= affected_units(old, partition)
+            else:  # defensive: without a snapshot, distrust the target units
+                units |= set(self._loads(cmd["units"]) or [])
+        return units
+
     def _planning_view(self, conn: sqlite3.Connection, row_id: str) -> list[Compartment]:
         blocked = self._pending_open_units(conn, row_id)
         blocked |= self._reserved_units(conn, row_id)
+        blocked |= self._unconfirmed_reshape_units(conn, row_id)
         view = []
         for comp in self._compartments(conn, row_id):
             units = set(range(comp["start_unit"], comp["end_unit"] + 1))
@@ -321,6 +396,66 @@ class LockerService:
             )
             view.append(Compartment(comp["start_unit"], comp["end_unit"], empty, reshapeable))
         return view
+
+    def _available_compartments(
+        self,
+        conn: sqlite3.Connection,
+        row_id: str,
+        *,
+        partition: list[list[int]] | None = None,
+        extra_occupied: list[tuple[int, int]] | None = None,
+        extra_frozen: list[tuple[int, int]] | None = None,
+    ) -> list[dict]:
+        """Whole compartments of one row that a guarantee may use *right now*.
+
+        A compartment counts only when it is part of an active (ACTIVE) row,
+        empty, door confirmed CLOSED, carries no unresolved open command, is
+        not affected by an unconfirmed reshape, is not frozen by a migration
+        or promotion reservation, and is not otherwise occupied.
+        `partition` lets a caller evaluate a would-be layout before issuing it;
+        `extra_occupied` removes a proposed new occupant (the target of the
+        request being judged); `extra_frozen` removes a range that is being
+        reserved for a migration or claim before that write is applied.
+        """
+        if self._row_status(conn, row_id) != ROW_ACTIVE:
+            return []
+        blocked = self._pending_open_units(conn, row_id)
+        blocked |= self._reserved_units(conn, row_id)
+        blocked |= self._unconfirmed_reshape_units(conn, row_id)
+        occupied_ranges = set(extra_occupied or ())
+        frozen_ranges = set(extra_frozen or ())
+        if partition is None:
+            ranges = [(c["start_unit"], c["end_unit"], c["door_state"],
+                       c["deposit_id"], c["reserved_for"])
+                      for c in self._compartments(conn, row_id)]
+        else:
+            actual = {(c["start_unit"], c["end_unit"]): c
+                      for c in self._compartments(conn, row_id)}
+            ranges = []
+            for part in partition:
+                start, end = part[0], part[-1]
+                current = actual.get((start, end))
+                # Untouched compartments keep their real door state/occupancy;
+                # reshaped ranges are assessed as newly closed empty slabs.
+                door = current["door_state"] if current is not None else DOOR_CLOSED
+                dep = current["deposit_id"] if current is not None else None
+                reserved = current["reserved_for"] if current is not None else None
+                ranges.append((start, end, door, dep, reserved))
+        result = []
+        for start, end, door, dep, reserved in ranges:
+            if dep is not None:
+                continue
+            if door != DOOR_CLOSED:
+                continue
+            if (start, end) in occupied_ranges or (start, end) in frozen_ranges:
+                continue
+            if reserved is not None:
+                continue
+            if set(range(start, end + 1)) & blocked:
+                continue
+            result.append({"row_id": row_id, "start": start, "end": end,
+                           "size": end - start + 1})
+        return result
 
     def _deposit_view(self, row: sqlite3.Row) -> dict:
         return {
@@ -354,10 +489,99 @@ class LockerService:
                 (row_id, start, end, DOOR_CLOSED, deposit_id),
             )
 
+    def _write_row_partition(self, conn: sqlite3.Connection, row_id: str,
+                             partition: list[list[int]],
+                             target: tuple[int, int],
+                             target_deposit_id: str | None) -> None:
+        """Install a reshaped partition, preserving every other occupancy.
+
+        A partition change only alters walls; compartments that already exist
+        elsewhere in the row keep their depositor (and their door state). Only
+        the requested target range is (re)assigned - to the new deposit, or to
+        None when it is merely being freed. This is what stops a customer
+        reshape from silently freeing other people's stored luggage.
+        """
+        current = {c["start_unit"]: c for c in self._compartments(conn, row_id)}
+        conn.execute("DELETE FROM compartments WHERE row_id=?", (row_id,))
+        for part in partition:
+            start, end = part[0], part[-1]
+            occupant = None
+            door = DOOR_CLOSED
+            existing = current.get(start)
+            if existing is not None and existing["end_unit"] == end:
+                occupant = existing["deposit_id"]
+                door = existing["door_state"]
+            if (start, end) == target:
+                occupant = target_deposit_id
+            conn.execute(
+                "INSERT INTO compartments(row_id, start_unit, end_unit, door_state, "
+                "deposit_id) VALUES (?,?,?,?,?)",
+                (row_id, start, end, door, occupant),
+            )
+
     def _release_deposit(self, conn: sqlite3.Connection, deposit_id: str) -> None:
         conn.execute(
             "UPDATE compartments SET deposit_id=NULL WHERE deposit_id=?", (deposit_id,)
         )
+
+    def _mark_reservation_item_stored(self, conn: sqlite3.Connection,
+                                      deposit_id: str) -> None:
+        """A reserved item is now stored with its ordinary credential.
+
+        Once stored it is ordinary luggage: the quota no longer counts it and
+        its later pickup/cancel follows the normal flow. A reservation that
+        ends does not touch it.
+        """
+        dep = conn.execute("SELECT * FROM deposits WHERE deposit_id=?",
+                           (deposit_id,)).fetchone()
+        if not dep or not dep["reservation_id"]:
+            return
+        conn.execute(
+            "UPDATE group_reservation_items SET state=?, updated_at=? "
+            "WHERE reservation_id=? AND item_index=?",
+            (RI_STORED, time.time(), dep["reservation_id"],
+             dep["reservation_item_index"]),
+        )
+
+    def _release_reservation_claim(self, conn: sqlite3.Connection,
+                                   deposit_id: str, prior_state: str | None = None) -> None:
+        """Intake ended without storing anything: the item returns to unclaimed.
+
+        If the reservation is still active the item may be started again with
+        a fresh request_id; otherwise it is invalid and the space is ordinary
+        public capacity again. The space itself is released by the caller.
+        """
+        dep = conn.execute("SELECT * FROM deposits WHERE deposit_id=?",
+                           (deposit_id,)).fetchone()
+        if not dep or not dep["reservation_id"]:
+            return
+        rsv = conn.execute("SELECT * FROM group_reservations WHERE reservation_id=?",
+                           (dep["reservation_id"],)).fetchone()
+        item = conn.execute(
+            "SELECT * FROM group_reservation_items WHERE reservation_id=? "
+            "AND item_index=?",
+            (dep["reservation_id"], dep["reservation_item_index"]),
+        ).fetchone()
+        if not item or item["state"] != RI_STARTED:
+            return
+        now = time.time()
+        if rsv and rsv["state"] == RSV_ACTIVE:
+            conn.execute(
+                "UPDATE group_reservation_items SET state=?, deposit_id=NULL, "
+                "claim_request_id=NULL, updated_at=? WHERE reservation_id=? "
+                "AND item_index=?",
+                (RI_UNCLAIMED, now, dep["reservation_id"],
+                 dep["reservation_item_index"]),
+            )
+        else:
+            # The reservation ended while this item's intake was in progress:
+            # a cancelled intake leaves the item invalid, not re-claimable.
+            conn.execute(
+                "UPDATE group_reservation_items SET state=?, updated_at=? "
+                "WHERE reservation_id=? AND item_index=?",
+                (RI_INVALID, now, dep["reservation_id"],
+                 dep["reservation_item_index"]),
+            )
 
     def _row_status(self, conn: sqlite3.Connection, row_id: str) -> str:
         row = self._get_row(conn, row_id)
@@ -481,6 +705,332 @@ class LockerService:
             return {"anomalies": anomalies, "stale_events": stale,
                     "pending_commands": pending, "troubled_deposits": troubled}
 
+    # ------------------------------------------------------------------ group reservations
+    def _group_reservation(self, conn: sqlite3.Connection,
+                           reservation_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM group_reservations WHERE reservation_id=?",
+                           (reservation_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404,
+                                detail=f"unknown reservation_id {reservation_id}")
+        return row
+
+    def _group_items(self, conn: sqlite3.Connection,
+                     reservation_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM group_reservation_items WHERE reservation_id=? "
+            "ORDER BY item_index", (reservation_id,)
+        ).fetchall()
+
+    def _open_group_reservations(self, conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT * FROM group_reservations WHERE state=? ORDER BY created_at",
+            (RSV_ACTIVE,),
+        ).fetchall()
+
+    def _expire_due_reservations(self, conn: sqlite3.Connection) -> None:
+        """Lazily end reservations whose claim deadline has passed.
+
+        Ending only releases unstarted quota; anything whose intake has begun
+        keeps its ordinary handshake and is never freed early.
+        """
+        now = time.time()
+        due = conn.execute(
+            "SELECT * FROM group_reservations WHERE state=? AND deadline_at<=?",
+            (RSV_ACTIVE, now),
+        ).fetchall()
+        for rsv in due:
+            self._end_group_reservation(conn, rsv, RSV_EXPIRED)
+
+    def _end_group_reservation(self, conn: sqlite3.Connection, rsv: sqlite3.Row,
+                               new_state: str) -> None:
+        if rsv["state"] in RSV_ENDED:
+            return
+        now = time.time()
+        conn.execute(
+            "UPDATE group_reservations SET state=?, ended_at=?, updated_at=? "
+            "WHERE reservation_id=?",
+            (new_state, now, now, rsv["reservation_id"]),
+        )
+        for item in self._group_items(conn, rsv["reservation_id"]):
+            if item["state"] == RI_UNCLAIMED:
+                conn.execute(
+                    "UPDATE group_reservation_items SET state=?, updated_at=? "
+                    "WHERE reservation_id=? AND item_index=?",
+                    (RI_INVALID, now, rsv["reservation_id"], item["item_index"]),
+                )
+
+    def _unstarted_group_items(self, conn: sqlite3.Connection,
+                               exclude_reservation: str | None = None,
+                               exclude_item: tuple[str, int | None] | None = None,
+                               ) -> list[dict]:
+        """Every still-guaranteed item, with the rows its reservation allows."""
+        items: list[dict] = []
+        for rsv in self._open_group_reservations(conn):
+            if exclude_reservation and rsv["reservation_id"] == exclude_reservation:
+                continue
+            rows = self._loads(rsv["row_ids"])
+            for item in self._group_items(conn, rsv["reservation_id"]):
+                if item["state"] != RI_UNCLAIMED:
+                    continue
+                if exclude_item and exclude_item[0] == rsv["reservation_id"]:
+                    if exclude_item[1] is None or exclude_item[1] == item["item_index"]:
+                        continue
+                items.append({"reservation_id": rsv["reservation_id"],
+                              "item_index": item["item_index"],
+                              "size": item["size"], "row_ids": rows})
+        return items
+
+    def _projection_of(self, conn: sqlite3.Connection, row_id: str,
+                       occupant: tuple[int, int]) -> list[list[int]] | None:
+        """The target layout a standard deposit would create for `occupant`."""
+        view = self._planning_view(conn, row_id)
+        start, end = occupant
+        if not exact_compartment_exists(view, start, end):
+            return build_target_partition(view, start, end)
+        return [[c.start, c.end] for c in view]
+
+    @staticmethod
+    def _match_items(items: list[dict], compartments: list[dict]) -> tuple[list[dict], list[dict]]:
+        """Bipartite exact-size matching of guaranteed items onto real compartments.
+
+        Each item may use any compartment of exactly its size in one of its
+        reservation's named rows, and no compartment may serve two items.
+        Returns (assignments, unsettled_items). A plain augmenting-path
+        maximum matching is used, so a greedy early pick can never falsely
+        declare infeasibility. Iteration order is deterministic (item order
+        then row-id/start-unit), so repeated checks agree.
+        """
+        comps = sorted(compartments, key=lambda c: (c["row_id"], c["start"]))
+        match_of_comp: dict[tuple[str, int], int] = {}
+        assignments: dict[int, dict] = {}
+
+        def try_augment(idx: int, seen: set) -> bool:
+            item = items[idx]
+            for comp in comps:
+                key = (comp["row_id"], comp["start"])
+                if comp["size"] != item["size"] or key in seen:
+                    continue
+                if item["row_ids"] and comp["row_id"] not in item["row_ids"]:
+                    continue
+                seen.add(key)
+                holder = match_of_comp.get(key)
+                if holder is None or try_augment(holder, seen):
+                    match_of_comp[key] = idx
+                    assignments[idx] = comp
+                    return True
+            return False
+
+        for idx in range(len(items)):
+            if idx not in assignments:
+                try_augment(idx, set())
+        unsettled = [items[i] for i in range(len(items)) if i not in assignments]
+        ordered_pairs = [{"item": items[i], "compartment": assignments[i]}
+                         for i in sorted(assignments)]
+        return ordered_pairs, unsettled
+
+    def _quota_feasible(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        row_partition: dict[str, list[list[int]]] | None = None,
+        extra_occupied: dict[str, list[tuple[int, int]]] | None = None,
+        removed_rows: set[str] | None = None,
+        exclude_reservation: str | None = None,
+        exclude_item: tuple[str, int] | None = None,
+        extra_items: list[dict] | None = None,
+    ) -> bool:
+        """Whether every unstarted guaranteed item can be placed simultaneously.
+
+        Whole, currently realizable compartments in each reservation's named
+        rows are pooled and exactly-size matched to all still-guaranteed
+        items. `row_partition` evaluates a proposed reshape layout before it is
+        issued; `extra_occupied` removes proposed new occupants; `removed_rows`
+        models rows leaving service; `exclude_*` drops the item currently being
+        started; `extra_items` evaluates a reservation being accepted.
+        """
+        items = self._unstarted_group_items(
+            conn, exclude_reservation=exclude_reservation, exclude_item=exclude_item)
+        items.extend(extra_items or [])
+        row_ids = sorted({row_id for item in items for row_id in item["row_ids"]})
+        compartments: list[dict] = []
+        for row_id in row_ids:
+            if removed_rows and row_id in removed_rows:
+                continue
+            compartments.extend(self._available_compartments(
+                conn, row_id,
+                partition=(row_partition or {}).get(row_id),
+                extra_occupied=(extra_occupied or {}).get(row_id)))
+        _, unsettled = self._match_items(items, compartments)
+        return not unsettled
+
+    def accept_group_reservation(self, body: GroupReservationRequest
+                                 ) -> tuple[int, dict]:
+        return self._accept_group_reservation(body)
+
+    def _accept_group_reservation(self, body: GroupReservationRequest
+                                  ) -> tuple[int, dict]:
+        """Accept a whole-batch guarantee or reject it without any side effect.
+
+        Acceptance issues no hardware command and opens no door. It only
+        verifies, under the service lock, that every item can be given a
+        distinct same-size *existing* ready compartment in the named rows, and
+        that every already-accepted reservation still fits alongside.
+        """
+        row_ids = list(dict.fromkeys(body.row_ids))
+        item_refs: list[str] = [item.item_ref for item in body.items]
+        if len(set(item_refs)) != len(item_refs):
+            raise HTTPException(status_code=409, detail="item_ref must be unique")
+        sizes = [item.size for item in body.items]
+        with self.lock:
+            with self._connect() as conn:
+                self._expire_due_reservations(conn)
+                for row_id in row_ids:
+                    self._get_row(conn, row_id)
+                    if self._row_status(conn, row_id) != ROW_ACTIVE:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"row {row_id} cannot accept group quota "
+                                   f"({self._row_status(conn, row_id)})",
+                        )
+                available: list[dict] = []
+                for row_id in row_ids:
+                    available.extend(self._available_compartments(conn, row_id))
+                new_items = [{"reservation_id": None, "item_index": index,
+                              "size": item.size, "row_ids": row_ids}
+                             for index, item in enumerate(body.items)]
+                _, unsettled = self._match_items(new_items, available)
+                if unsettled:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=("no distinct ready compartments of the requested sizes "
+                                f"for {len(unsettled)} item(s) in rows {row_ids}"),
+                    )
+                if not self._quota_feasible(conn, extra_items=new_items):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="existing group reservations would no longer fit",
+                    )
+                now = time.time()
+                reservation_id = uuid.uuid4().hex
+                # Claim codes are short, unique and returned per item.
+                claim_codes: list[str] = []
+                used_codes = {r["claim_code"] for r in conn.execute(
+                    "SELECT claim_code FROM group_reservation_items")}
+                while len(claim_codes) < len(body.items):
+                    code = secrets.token_hex(4)
+                    if code not in used_codes:
+                        claim_codes.append(code)
+                        used_codes.add(code)
+                conn.execute(
+                    "INSERT INTO group_reservations(reservation_id, row_ids, state, "
+                    "deadline_at, sim, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (reservation_id, json.dumps(row_ids), RSV_ACTIVE,
+                     now + body.deadline_seconds,
+                     json.dumps(body.sim.model_dump()) if body.sim else None,
+                     now, now),
+                )
+                for index, item in enumerate(body.items):
+                    conn.execute(
+                        "INSERT INTO group_reservation_items(reservation_id, "
+                        "item_index, item_ref, size, claim_code, state, created_at, "
+                        "updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (reservation_id, index, item.item_ref, item.size,
+                         claim_codes[index], RI_UNCLAIMED, now, now),
+                    )
+            with self._connect() as conn:
+                return 201, self._group_reservation_view(conn, reservation_id)
+
+    def _group_reservation_view(self, conn: sqlite3.Connection,
+                                reservation_id: str) -> dict:
+        rsv = self._group_reservation(conn, reservation_id)
+        items = self._group_items(conn, reservation_id)
+        out_items = []
+        for item in items:
+            deposit = None
+            if item["deposit_id"]:
+                deposit = self._deposit_view(
+                    self._get_deposit(conn, item["deposit_id"]))
+            out_items.append({
+                "item_index": item["item_index"],
+                "item_ref": item["item_ref"],
+                "size": item["size"],
+                "claim_code": item["claim_code"],
+                "state": item["state"],
+                "deposit_id": item["deposit_id"],
+                "deposit_state": deposit["state"] if deposit else None,
+                "row_id": deposit["row_id"] if deposit else None,
+                "units": deposit["units"] if deposit else None,
+                "credential": deposit["credential"] if deposit else None,
+            })
+        status = {
+            "reservation_id": rsv["reservation_id"],
+            "row_ids": self._loads(rsv["row_ids"]),
+            "state": rsv["state"],
+            "deadline_at": rsv["deadline_at"],
+            "created_at": rsv["created_at"],
+            "ended_at": rsv["ended_at"],
+            "items_total": len(items),
+            "items_unclaimed": sum(1 for i in items if i["state"] == RI_UNCLAIMED),
+            "items_starting": sum(1 for i in items if i["state"] == RI_STARTED),
+            "items_stored": sum(1 for i in items if i["state"] == RI_STORED),
+            "items_invalid": sum(1 for i in items if i["state"] == RI_INVALID),
+            "items": out_items,
+        }
+        return status
+
+    def list_group_reservations(self) -> list[dict]:
+        with self.lock, self._connect() as conn:
+            self._expire_due_reservations(conn)
+            return [self._group_reservation_view(conn, r["reservation_id"])
+                    for r in conn.execute(
+                        "SELECT * FROM group_reservations ORDER BY created_at").fetchall()]
+
+    def group_reservation_detail(self, reservation_id: str) -> dict:
+        with self.lock, self._connect() as conn:
+            self._expire_due_reservations(conn)
+            return self._group_reservation_view(conn, reservation_id)
+
+    def group_reservation_item_detail(self, reservation_id: str,
+                                      claim_code: str) -> dict:
+        with self.lock, self._connect() as conn:
+            self._expire_due_reservations(conn)
+            return self._group_item_view(conn, reservation_id, claim_code)
+
+    def cancel_group_reservation(self, reservation_id: str) -> dict:
+        with self.lock, self._connect() as conn:
+            rsv = self._group_reservation(conn, reservation_id)
+            self._expire_due_reservations(conn)
+            rsv = self._group_reservation(conn, reservation_id)
+            if rsv["state"] == RSV_CANCELLED:
+                return self._group_reservation_view(conn, reservation_id)
+            if rsv["state"] != RSV_ACTIVE:
+                raise HTTPException(status_code=409,
+                                    detail=f"reservation already {rsv['state']}")
+            self._end_group_reservation(conn, rsv, RSV_CANCELLED)
+            return self._group_reservation_view(conn, reservation_id)
+
+    def _group_item_view(self, conn: sqlite3.Connection, reservation_id: str,
+                         claim_code: str) -> dict:
+        item = conn.execute(
+            "SELECT * FROM group_reservation_items WHERE reservation_id=? "
+            "AND claim_code=?", (reservation_id, claim_code),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="unknown claim_code")
+        view = self._group_reservation_view(conn, reservation_id)
+        return next(i for i in view["items"]
+                    if i["item_index"] == item["item_index"])
+
+    def _group_item_by_claim(self, conn: sqlite3.Connection,
+                             claim_code: str) -> sqlite3.Row:
+        item = conn.execute(
+            "SELECT * FROM group_reservation_items WHERE claim_code=?",
+            (claim_code,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="unknown claim_code")
+        return item
+
     # ------------------------------------------------------------------ command issuance
     def _create_command(self, conn: sqlite3.Connection, deposit_id: str, kind: str,
                         row_id: str, units: list[int], sim: dict | None,
@@ -536,6 +1086,7 @@ class LockerService:
                         status_code=409,
                         detail=f"row {body.row_id} does not accept deposits ({row['status']})",
                     )
+                self._expire_due_reservations(conn)
                 plan = choose_compartment(self._planning_view(conn, body.row_id), body.size)
                 if plan is None:
                     raise HTTPException(
@@ -545,6 +1096,36 @@ class LockerService:
                 start, end, cost = plan
                 planning = self._planning_view(conn, body.row_id)
                 current = self._compartments(conn, body.row_id)
+                # The reservation rule: when this row has more than one way to
+                # place the request, keep the planner's original preference
+                # order among the alternatives that leave every committed group
+                # quota placeable. Without active quota on this row the first
+                # (legacy) candidate is exactly what the old code chose.
+                candidates = enumerate_compartment_candidates(planning, body.size)
+                if any(body.row_id in self._loads(r["row_ids"]) for r in
+                       self._open_group_reservations(conn)):
+                    chosen = None
+                    for candidate in candidates:
+                        c_start, c_end, _ = candidate
+                        projection = self._projection_of(
+                            conn, body.row_id, (c_start, c_end))
+                        occupant = (c_start, c_end)
+                        # The pool of reservation rows is shared, so the whole
+                        # quota is re-matched with this proposal applied.
+                        if self._quota_feasible(
+                                conn,
+                                row_partition={body.row_id: projection},
+                                extra_occupied={body.row_id: [occupant]}):
+                            chosen = candidate
+                            break
+                    if chosen is None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=("no placement of this size keeps the committed "
+                                    "group reservation placeable"),
+                        )
+                    start, end, cost = chosen
+                    planning = self._planning_view(conn, body.row_id)
                 deposit_id = uuid.uuid4().hex
                 snapshot = [[c["start_unit"], c["end_unit"]] for c in current]
                 # Reshape is required unless the target already exists as one
@@ -562,16 +1143,10 @@ class LockerService:
                 else:
                     partition = build_target_partition(planning, start, end)
                     # New layout: only the target compartment is reserved; every
-                    # leftover singleton stays empty and available.
-                    conn.execute("DELETE FROM compartments WHERE row_id=?",
-                                 (body.row_id,))
-                    for part in partition:
-                        part_deposit = deposit_id if part[0] == start and part[-1] == end else None
-                        conn.execute(
-                            "INSERT INTO compartments(row_id, start_unit, end_unit, "
-                            "door_state, deposit_id) VALUES (?,?,?,?,?)",
-                            (body.row_id, part[0], part[-1], DOOR_CLOSED, part_deposit),
-                        )
+                    # leftover compartment keeps its previous occupancy, and the
+                    # untouched free pieces stay available.
+                    self._write_row_partition(
+                        conn, body.row_id, partition, (start, end), deposit_id)
                     initial_state = ST_RESHAPE_PENDING
                 conn.execute(
                     "INSERT INTO deposits(deposit_id, row_id, start_unit, end_unit, size, "
@@ -716,6 +1291,20 @@ class LockerService:
                         detail=f"source row has unfinished deposits: {unfinished}",
                     )
 
+                # A group reservation counts the source row's promise only
+                # while the row is in service: starting maintenance withdraws
+                # it. Before anything is written, prove the whole operation
+                # (move every item *and* drop the source quota, with each
+                # target slot occupied) keeps all remaining quota placeable.
+                if not self._migration_keeps_quota(
+                        conn, body.source_row_id,
+                        [(d["size"], None) for d in source_deposits]):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=("relocating this row would make an active group "
+                                "reservation no longer placeable"),
+                    )
+
                 try:
                     health = self.hw.row_health(body.source_row_id)
                 except HardwareError as exc:
@@ -731,35 +1320,16 @@ class LockerService:
                 self._require_closed_doors(conn, body.source_row_id)
 
                 # Choose every target before mutating anything: the whole batch
-                # must be placeable, otherwise nothing is accepted.
-                assignments: list[tuple[sqlite3.Row, str, int, int]] = []
-                used: dict[str, set[int]] = {row_id: set() for row_id in target_ids}
-                for dep in source_deposits:
-                    placed = False
-                    for target in target_ids:
-                        # Use the exact-fit chooser: migration never reshapes.
-                        view = self._planning_view(conn, target)
-                        taken = used[target]
-                        candidate = choose_exact_compartment(
-                            [Compartment(c.start, c.end, c.empty,
-                                         c.reshapeable and c.start not in taken)
-                             for c in view],
-                            dep["size"],
-                        )
-                        if candidate is not None:
-                            start, end = candidate
-                            used[target].add(start)
-                            assignments.append((dep, target, start, end))
-                            placed = True
-                            break
-                    if not placed:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                f"no ready compartment of size {dep['size']} for deposit "
-                                f"{dep['deposit_id']}; migration needs the whole batch to fit"
-                            ),
-                        )
+                # must be placeable *and* leave every group quota placeable.
+                # If any alternative assignment satisfies both, the migration
+                # is accepted; only when none exists is it rejected untouched.
+                assignments = self._assign_migration_targets(
+                    conn, body.source_row_id, target_ids, source_deposits)
+                if not assignments:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="source row has no stored items to relocate",
+                    )
 
                 now = time.time()
                 migration_id = uuid.uuid4().hex
@@ -825,6 +1395,86 @@ class LockerService:
                                   row_id: str, units: list[int],
                                   sim: dict | None) -> str:
         return self._create_command(conn, deposit_id, REQ_OPEN, row_id, units, sim)
+
+    def _migration_target_keeps_quota(
+            self, conn: sqlite3.Connection, target: str,
+            occupant: tuple[int, int], batch_occupied: list[tuple[int, int]]) -> bool:
+        """Whether moving an item into this exact compartment keeps quota.
+
+        The target space is an existing ready compartment of the item's size
+        (migration never reshapes) and becomes occupied, so it leaves the
+        shared pool; all still-guaranteed items must remain placeable in the
+        remaining pool of their reservation rows.
+        """
+        return self._quota_feasible(
+            conn, extra_occupied={target: [occupant, *batch_occupied]})
+
+    def _assign_migration_targets(
+            self, conn: sqlite3.Connection, source_row_id: str,
+            target_ids: list[str], source_deposits: list[sqlite3.Row]
+            ) -> list[tuple[sqlite3.Row, str, int, int]]:
+        """Backtracking search for a whole-batch target assignment.
+
+        Migration never reshapes: each item must get an existing, exactly
+        same-size ready compartment, and distinct items need distinct
+        compartments. A candidate is only usable while every active group
+        reservation's unstarted quota stays placeable. Trying every combination
+        (rather than one greedy choice per item) is what lets the migration
+        proceed whenever *some* placement satisfies both constraints.
+        """
+        # Candidate compartments per target row: only compartments that already
+        # exist as one whole, empty, ready unit range (migration never reshapes).
+        candidates: dict[str, list[tuple[int, int]]] = {}
+        for target in target_ids:
+            comps = self._available_compartments(conn, target)
+            candidates[target] = sorted(
+                ((c["start"], c["end"]) for c in comps), key=lambda p: (p[0], p[1]))
+        used: dict[str, list[tuple[int, int]]] = {t: [] for t in target_ids}
+
+        def search(index: int) -> list[tuple[sqlite3.Row, str, int, int]] | None:
+            if index == len(source_deposits):
+                return []
+            dep = source_deposits[index]
+            size = dep["size"]
+            for target in target_ids:
+                for start, end in candidates[target]:
+                    if end - start + 1 != size:
+                        continue
+                    if any(start == s for s, _ in used[target]):
+                        continue
+                    batch_occupied = used[target]
+                    if not self._migration_target_keeps_quota(
+                            conn, target, (start, end), batch_occupied):
+                        continue
+                    used[target].append((start, end))
+                    rest = search(index + 1)
+                    if rest is not None:
+                        return [(dep, target, start, end), *rest]
+                    used[target].pop()
+            return None
+
+        result = search(0)
+        if result is None:
+            raise HTTPException(
+                status_code=409,
+                detail=("no placement of the whole batch keeps every ready target "
+                        "compartment and active group quota intact"),
+            )
+        return result
+
+    def _migration_keeps_quota(
+            self, conn: sqlite3.Connection, source_row_id: str,
+            moving: list[tuple[int, None]]) -> bool:
+        """Batch-level feasibility of a whole-row migration against quota.
+
+        Runs before any write. The source row leaves service, so any quota it
+        carried must be satisfied by the other rows in each reservation's list.
+        Moved items land in existing target compartments; those specific slots
+        are additionally occupied (the per-item target check applies the same
+        rule once the slot is chosen).
+        """
+        return self._quota_feasible(
+            conn, removed_rows={source_row_id})
 
     # ------------------------------------------------------------------ migration views
     def _item_stage_view(self, item: sqlite3.Row) -> dict:
@@ -1174,6 +1824,132 @@ class LockerService:
             self.sync_once()
             time.sleep(min(0.05, max(0.0, deadline - time.time())))
 
+    # ------------------------------------------------------------------ staff claim
+    def start_group_claim(self, reservation_id: str, claim_code: str,
+                          body: GroupClaimRequest) -> tuple[int, dict]:
+        """Staff begin storing one reserved item.
+
+        The reservation only promises sizes and named rows, never a pinned
+        compartment, so a compliant whole compartment of exactly the claimed
+        size is chosen *now* - the same original selection order as ordinary
+        intake - and held exclusively for this item through the normal deposit
+        handshake. No door is opened before staff ask to start storing.
+
+        Idempotency: the request_id is persisted with the created deposit.
+        Re-sending it returns the original deposit record; a second live claim
+        for the same item (different request_id) is refused.
+        """
+        sim = body.sim.model_dump() if body.sim else None
+        with self.lock:
+            with self._connect() as conn:
+                self._expire_due_reservations(conn)
+                rsv = self._group_reservation(conn, reservation_id)
+                item = conn.execute(
+                    "SELECT * FROM group_reservation_items WHERE reservation_id=? "
+                    "AND claim_code=?", (reservation_id, claim_code),
+                ).fetchone()
+                if not item:
+                    raise HTTPException(status_code=404, detail="unknown claim_code")
+                replay = conn.execute(
+                    "SELECT * FROM group_claims WHERE request_id=?",
+                    (body.request_id,)).fetchone()
+                if replay:
+                    if (replay["reservation_id"] != reservation_id
+                            or replay["item_index"] != item["item_index"]):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="request_id was already used for another claim")
+                    with self._connect() as conn2:
+                        return 200, self._deposit_view(
+                            self._get_deposit(conn2, replay["deposit_id"]))
+                if rsv["state"] in RSV_ENDED:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"reservation is {rsv['state']}; unstarted quota is released")
+                if item["state"] != RI_UNCLAIMED:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"item already started ({item['state']})")
+                row_ids = self._loads(rsv["row_ids"])
+                for row_id in row_ids:
+                    self._get_row(conn, row_id)
+                if sim is None and rsv["sim"] is not None:
+                    sim = self._loads(rsv["sim"])
+                # Find a compliant exact-size compartment across the named rows,
+                # in the planner's original order, that keeps the rest of this
+                # reservation placeable. Only a *currently existing* whole
+                # compartment qualifies; starting a claim never reshapes.
+                placement = None
+                for row_id in row_ids:
+                    if self._row_status(conn, row_id) != ROW_ACTIVE:
+                        continue
+                    comps = self._available_compartments(conn, row_id)
+                    for comp in sorted(comps, key=lambda c: c["start"]):
+                        if comp["size"] != item["size"]:
+                            continue
+                        if not self._reservation_rest_fits(
+                                conn, reservation_id, item["item_index"],
+                                row_id, (comp["start"], comp["end"])):
+                            continue
+                        placement = (row_id, comp)
+                        break
+                    if placement:
+                        break
+                if placement is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=("no compliant exact-size compartment for this item "
+                                "keeps the reservation placeable"),
+                    )
+                row_id, comp = placement
+                deposit_id = uuid.uuid4().hex
+                now = time.time()
+                conn.execute(
+                    "UPDATE compartments SET deposit_id=? WHERE row_id=? "
+                    "AND start_unit=?", (deposit_id, row_id, comp["start"]),
+                )
+                conn.execute(
+                    "INSERT INTO deposits(deposit_id, row_id, start_unit, end_unit, "
+                    "size, state, created_at, updated_at, reservation_id, "
+                    "reservation_item_index) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (deposit_id, row_id, comp["start"], comp["end"],
+                     item["size"], ST_WAIT_OPEN, now, now,
+                     reservation_id, item["item_index"]),
+                )
+                open_cmd = self._create_command(
+                    conn, deposit_id, REQ_OPEN, row_id,
+                    list(range(comp["start"], comp["end"] + 1)), sim)
+                conn.execute(
+                    "UPDATE group_reservation_items SET state=?, deposit_id=?, "
+                    "claim_request_id=?, updated_at=? WHERE reservation_id=? "
+                    "AND item_index=?",
+                    (RI_STARTED, deposit_id, body.request_id, now,
+                     reservation_id, item["item_index"]),
+                )
+                conn.execute(
+                    "INSERT INTO group_claims(request_id, reservation_id, "
+                    "item_index, deposit_id, created_at) VALUES (?,?,?,?,?)",
+                    (body.request_id, reservation_id, item["item_index"],
+                     deposit_id, now),
+                )
+            self._safe_transmit(open_cmd)
+            self.sync_once()
+            with self._connect() as conn:
+                return 201, self._deposit_view(self._get_deposit(conn, deposit_id))
+
+    def _reservation_rest_fits(self, conn: sqlite3.Connection,
+                               reservation_id: str, item_index: int,
+                               row_id: str, occupant: tuple[int, int]) -> bool:
+        """Whether taking `occupant` keeps every *other* guaranteed item placeable.
+
+        The item being started is removed from the demand (its own space is the
+        occupant), and the pool is re-matched across all reservations' rows.
+        """
+        return self._quota_feasible(
+            conn, exclude_item=(reservation_id, item_index),
+            extra_occupied={row_id: [occupant]},
+        )
+
     # ------------------------------------------------------------------ staff actions
     def place_item(self, deposit_id: str) -> dict:
         with self.lock, self._connect() as conn:
@@ -1206,6 +1982,7 @@ class LockerService:
                         (ST_CANCELLED, time.time(), deposit_id),
                     )
                     self._release_deposit(conn, deposit_id)
+                    self._release_reservation_claim(conn, deposit_id, ST_CLOSED_NO_ITEM)
                     return self._deposit_view(self._get_deposit(conn, deposit_id))
                 conn.execute(
                     "UPDATE deposits SET state=?, updated_at=? WHERE deposit_id=?",
@@ -1286,6 +2063,13 @@ class LockerService:
             self._pull_and_apply_events()
             try:
                 self.retry_finalize_pending()
+            except Exception:  # pragma: no cover - never break the sync loop
+                pass
+            # Deadlines are also enforced without waiting for an API call, so
+            # released quota becomes public capacity even on an idle backend.
+            try:
+                with self._connect() as conn:
+                    self._expire_due_reservations(conn)
             except Exception:  # pragma: no cover - never break the sync loop
                 pass
 
@@ -1489,14 +2273,24 @@ class LockerService:
                     "WHERE deposit_id=?",
                     (ST_ACTIVE, credential, time.time(), deposit_id),
                 )
+                self._mark_reservation_item_stored(conn, deposit_id)
                 return "applied: OPEN -> ACTIVE, credential issued"
             conn.execute("UPDATE deposits SET state=?, updated_at=? WHERE deposit_id=?",
                          (ST_CLOSED_NO_ITEM, time.time(), deposit_id))
+            # A reservation claim's space is safe to hand back as soon as the
+            # no-item close is confirmed: the still-active reservation may then
+            # start this piece again with a fresh request id. Ordinary
+            # deposits keep the historical rule (space is freed on cancel) so
+            # the door-not-closed injection is never reused prematurely.
+            if dep["reservation_id"]:
+                self._release_deposit(conn, deposit_id)
+                self._release_reservation_claim(conn, deposit_id, ST_CLOSED_NO_ITEM)
             return "applied: OPEN -> CLOSED_NO_ITEM"
         if state == ST_CANCEL_PENDING:
             conn.execute("UPDATE deposits SET state=?, updated_at=? WHERE deposit_id=?",
                          (ST_CANCELLED, time.time(), deposit_id))
             self._release_deposit(conn, deposit_id)
+            self._release_reservation_claim(conn, deposit_id, ST_CANCELLED)
             return "applied: CANCEL_PENDING -> CANCELLED, space released"
         if state == ST_PICKUP_OPEN:
             if dep["emptied"]:
@@ -1883,6 +2677,7 @@ class LockerService:
             (ST_FAILED, time.time(), deposit_id),
         )
         self._release_deposit(conn, deposit_id)
+        self._release_reservation_claim(conn, deposit_id, ST_FAILED)
 
     def _advance_after_success(self, conn: sqlite3.Connection,
                                cmd: sqlite3.Row) -> str | None:
@@ -2031,6 +2826,34 @@ def create_backend_app(db_path: str, hardware_base_url: str,
     @app.get("/credential-status")
     def credential_status(credential: str):
         return service.item_stages_for_credential(credential)
+
+    # ------------------------------------------------------------ group reservations API
+    @app.post("/group-reservations", status_code=201)
+    def create_group_reservation(body: GroupReservationRequest):
+        status, view = service.accept_group_reservation(body)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.get("/group-reservations")
+    def list_group_reservations():
+        return service.list_group_reservations()
+
+    @app.get("/group-reservations/{reservation_id}")
+    def group_reservation_detail(reservation_id: str):
+        return service.group_reservation_detail(reservation_id)
+
+    @app.get("/group-reservations/{reservation_id}/items/{claim_code}")
+    def group_reservation_item(reservation_id: str, claim_code: str):
+        return service.group_reservation_item_detail(reservation_id, claim_code)
+
+    @app.post("/group-reservations/{reservation_id}/items/{claim_code}/start")
+    def start_group_claim(reservation_id: str, claim_code: str,
+                          body: GroupClaimRequest):
+        status, view = service.start_group_claim(reservation_id, claim_code, body)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.post("/group-reservations/{reservation_id}/cancel")
+    def cancel_group_reservation(reservation_id: str):
+        return service.cancel_group_reservation(reservation_id)
 
     @app.post("/admin/sync")
     def force_sync():
